@@ -1,0 +1,269 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["numpy"]
+# ///
+"""
+Find subtitles burned into a video's picture (alien speech, signs) that no
+subtitle track carries, and time each one to the frame.
+
+Usage:
+    burned-subs-scan [--start S] [--end S] [--out DIR] VIDEO
+
+Pass 1 decodes only keyframes and scores a band across the lower picture
+(default 60-85% of the height) for subtitle text: pixels in the text's
+brightness range that touch a dark outline or drop shadow. Flat bright
+backgrounds (sand, floors, skies) have no such edge and score low.
+Pass 2 decodes every frame around each hit, finds where the text starts
+and ends, and splits it where the text changes.
+
+Limits: a cue that starts and ends between two keyframes is missed (the
+script warns when keyframes are more than 4 s apart); text without a dark
+outline or shadow is not detected; only one band is scanned (--band 0.05:0.3
+for text at the top). The brightness range depends on the transfer: text
+mastered in HDR (PQ) sat at 130-138 of 255 on A New Hope's UHD, not near 235
+as in SDR; yellow text is darker. Check with --dump and set --luma.
+
+Writes to DIR (default VIDEO-stem.burned/): crops/NNNN.png (the band at
+each subtitle's middle frame), tile-K.png (12 crops per sheet, in order),
+index.tsv (number, start, end, score) and burned.srt with the timings and
+"#N" as text. Read the tiles, replace each "#N" with its text, delete the
+false hits, and merge the cues into the film's .srt. Needs ffmpeg/ffprobe.
+"""
+
+import argparse
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+
+SCAN_WIDTH = 960       # band is scaled to this width before scoring
+TILE_ROWS = 12
+MIN_SCORE = 25.0       # text-edge pixels per 100 columns; see --dump
+STRIP = 0.45           # two lines of text fit in this share of the band
+MIN_CONC = 0.85        # share of edge pixels inside that strip; see --dump
+STRONG = 100.0         # a score this high is text even with busy background
+                       # around it (A New Hope: text 112-530, background <= 95)
+SAME_TEXT_IOU = 0.45   # edge masks of one subtitle overlap at least this much
+MIN_CUE = 0.35         # seconds; shorter runs are flicker, not a cue
+PAD = 2.0              # seconds decoded around a keyframe hit in pass 2
+MAX_EXTEND = 30        # a cue still on at a window's end extends it, PAD at a time
+
+
+def probe(video: pathlib.Path) -> tuple[int, int, str, float]:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "stream=width,height,color_transfer:format=start_time",
+         "-of", "default=nw=1", str(video)],
+        check=True, capture_output=True, text=True).stdout
+    kv = dict(line.split("=", 1) for line in out.split())
+    start = float(kv["start_time"]) if kv.get("start_time", "N/A") != "N/A" else 0.0
+    return int(kv["width"]), int(kv["height"]), kv.get("color_transfer", ""), start
+
+
+def frames(video, band, fn, origin, start=None, end=None, keyframes=False):
+    """Return (time, fn(gray band as uint8 array)) for each decoded frame.
+    Times are positions from the file's start, as -ss and players count
+    them: the frame's timestamp minus the container's start time (origin).
+    fn runs as frames arrive, so only its results stay in memory."""
+    x, y, w, h, sw, sh = band
+    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "info"]
+    if keyframes:
+        cmd += ["-skip_frame", "nokey"]
+    if start is not None:
+        cmd += ["-ss", f"{start:.3f}"]
+    if end is not None:
+        cmd += ["-to", f"{end:.3f}"]
+    cmd += ["-copyts", "-i", str(video), "-an", "-sn", "-dn", "-map", "0:v:0",
+            "-vf", f"crop={w}:{h}:{x}:{y},scale={sw}:{sh},format=gray,showinfo",
+            "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
+    size = sw * sh
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err)
+        results = []
+        while (buf := proc.stdout.read(size)) and len(buf) == size:
+            results.append(fn(np.frombuffer(buf, np.uint8).reshape(sh, sw)))
+        proc.wait()
+        err.seek(0)
+        log = err.read().decode(errors="replace")
+    if proc.returncode:
+        sys.exit(f"ffmpeg failed:\n{log[-2000:]}")
+    times = re.findall(r"showinfo.*? pts_time:(\S+)", log)
+    if len(times) != len(results):
+        sys.exit(f"ffmpeg gave {len(results)} frames but {len(times)} timestamps")
+    if "NOPTS" in times:
+        sys.exit("ffmpeg gave a frame without a timestamp")
+    return [(float(t) - origin, r) for t, r in zip(times, results)]
+
+
+def text_edges(g: np.ndarray, lo: int, hi: int) -> np.ndarray:
+    """Mask of text-bright pixels next to a dark outline or shadow pixel."""
+    text = (g >= lo) & (g <= hi)
+    dark = g < int(lo * 0.55)
+    near = np.zeros_like(dark)
+    hh, ww = dark.shape
+    for dy, dx in ((0, 1), (0, -1), (1, 0), (1, 1), (2, 2)):
+        # near[y, x] |= dark[y + dy, x + dx], without wrapping at the borders
+        near[max(0, -dy):hh - max(0, dy), max(0, -dx):ww - max(0, dx)] |= \
+            dark[max(0, dy):hh - max(0, -dy), max(0, dx):ww - max(0, -dx)]
+    return text & near
+
+
+def score(mask: np.ndarray) -> float:
+    return 100.0 * mask.sum() / mask.shape[1]
+
+
+def concentration(mask: np.ndarray) -> float:
+    """Share of the edge pixels inside the densest strip of STRIP of the
+    band's height: near 1 for one or two lines of text, low for texture."""
+    rows = mask.sum(1).astype(np.int64)
+    total = rows.sum()
+    if not total:
+        return 0.0
+    k = max(1, round(len(rows) * STRIP))
+    run = np.convolve(rows, np.ones(k, np.int64), "valid")
+    return run.max() / total
+
+
+def is_text(mask: np.ndarray) -> bool:
+    s = score(mask)
+    return s >= STRONG or (s >= MIN_SCORE and concentration(mask) >= MIN_CONC)
+
+
+def iou(a: np.ndarray, b: np.ndarray) -> float:
+    union = (a | b).sum()
+    return (a & b).sum() / union if union else 0.0
+
+
+def refine(video, band, lo, hi, origin, t0, t1):
+    """Split [t0, t1] into cues: runs of frames showing the same text. A cue
+    ends at the first frame without it; a window that ends while text is
+    still on is extended."""
+    seen = []
+    for _ in range(MAX_EXTEND):
+        part = frames(video, band, lambda g: text_edges(g, lo, hi), origin,
+                      t0, t1)
+        seen += [f for f in part if not seen or f[0] > seen[-1][0]]
+        if not part or not is_text(part[-1][1]):
+            break
+        t0, t1 = t1, t1 + PAD
+    step = (seen[-1][0] - seen[0][0]) / (len(seen) - 1) if len(seen) > 1 else 0
+    cues, cur = [], None
+    for t, m in seen:
+        s = score(m)
+        on = is_text(m)
+        if cur and (not on or iou(cur["ref"], m) < SAME_TEXT_IOU):
+            cur["end"] = t
+            cues.append(cur)
+            cur = None
+        if on and not cur:
+            cur = {"start": t, "ref": m, "best": s, "scores": []}
+        if cur:
+            cur["scores"].append(s)
+            if s > cur["best"]:   # a fade-in's first frame is a poor reference
+                cur["ref"], cur["best"] = m, s
+    if cur:
+        cur["end"] = seen[-1][0] + step
+        cues.append(cur)
+    return [c for c in cues if c["end"] - c["start"] >= MIN_CUE]
+
+
+def ts(t: float) -> str:
+    ms = max(0, round(t * 1000))
+    return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("video", type=pathlib.Path)
+    p.add_argument("--start", type=float, help="seconds")
+    p.add_argument("--end", type=float, help="seconds")
+    p.add_argument("--band", default="0.60:0.85",
+                   help="top:bottom of the scanned band, fractions of height")
+    p.add_argument("--luma", help="lo:hi brightness of the text, 0-255")
+    p.add_argument("--out", type=pathlib.Path)
+    p.add_argument("--dump", action="store_true",
+                   help="print every keyframe's score and stop (to tune)")
+    a = p.parse_args()
+
+    width, height, transfer, origin = probe(a.video)
+    if a.luma:
+        lo, hi = map(int, a.luma.split(":"))
+    elif transfer == "smpte2084":
+        lo, hi = 110, 175
+    else:
+        lo, hi = 190, 255
+        if transfer == "arib-std-b67":
+            print("HLG: the default range is SDR's and untested here; "
+                  "check with --dump and set --luma", file=sys.stderr)
+    top, bottom = map(float, a.band.split(":"))
+    y, h = int(height * top) // 2 * 2, int(height * (bottom - top)) // 2 * 2
+    sh = max(2, round(h * SCAN_WIDTH / width) // 2 * 2)
+    band = (0, y, width, h, SCAN_WIDTH, sh)
+    print(f"{width}x{height} {transfer or 'sdr'}: text luma {lo}-{hi}, "
+          f"band y {y}-{y + h}", file=sys.stderr)
+
+    def measure(g):
+        m = text_edges(g, lo, hi)
+        return score(m), concentration(m), is_text(m)
+
+    keys = frames(a.video, band, measure, origin, a.start, a.end, keyframes=True)
+    if a.dump:
+        for t, (s, c, _) in keys:
+            print(f"{ts(t)} {s:6.1f} {c:.2f}")
+        return 0
+    if len(keys) > 1:
+        gap = max(b[0] - a_[0] for a_, b in zip(keys, keys[1:]))
+        if gap > 2 * PAD:
+            print(f"warning: keyframes up to {gap:.1f} s apart; a cue between "
+                  "two of them is missed", file=sys.stderr)
+    hits = [t for t, (_, _, text) in keys if text]
+    print(f"pass 1: {len(hits)} keyframes with text", file=sys.stderr)
+
+    # Padded windows that touch are refined together, so no cue is cut
+    # between two windows or found twice.
+    spans = []
+    for t in hits:
+        if spans and t - PAD <= spans[-1][1]:
+            spans[-1][1] = t + PAD
+        else:
+            spans.append([max(0.0, t - PAD), t + PAD])
+    cues = []
+    for t0, t1 in spans:
+        cues += refine(a.video, band, lo, hi, origin, t0, t1)
+    print(f"pass 2: {len(cues)} cues", file=sys.stderr)
+
+    out = a.out or a.video.with_name(a.video.stem + ".burned")
+    (out / "crops").mkdir(parents=True, exist_ok=True)
+    for old in list((out / "crops").glob("*.png")) + list(out.glob("tile-*.png")):
+        old.unlink()
+    srt, tsv = [], ["n\tstart\tend\tscore"]
+    for n, c in enumerate(cues, 1):
+        mid = (c["start"] + c["end"]) / 2
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", f"{mid:.3f}",
+             "-i", str(a.video), "-frames:v", "1", "-vf",
+             f"crop={width}:{h}:0:{y},scale=1280:-2",
+             str(out / "crops" / f"{n:04d}.png")], check=True)
+        sc = sum(c["scores"]) / len(c["scores"])
+        srt.append(f"{n}\n{ts(c['start'])} --> {ts(c['end'])}\n#{n}\n")
+        tsv.append(f"{n}\t{ts(c['start'])}\t{ts(c['end'])}\t{sc:.1f}")
+        print(f"#{n:<3} {ts(c['start'])} --> {ts(c['end'])}  {sc:5.1f}")
+    for k in range(0, len(cues), TILE_ROWS):
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-start_number",
+             str(k + 1), "-i", str(out / "crops" / "%04d.png"), "-frames:v",
+             "1", "-vf", f"tile=1x{min(TILE_ROWS, len(cues) - k)}",
+             str(out / f"tile-{k // TILE_ROWS + 1}.png")], check=True)
+    (out / "burned.srt").write_text("\n".join(srt), encoding="utf-8")
+    (out / "index.tsv").write_text("\n".join(tsv) + "\n", encoding="utf-8")
+    print(f"wrote {out}/ (tile-K.png holds cues {TILE_ROWS}(K-1)+1 onward)",
+          file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

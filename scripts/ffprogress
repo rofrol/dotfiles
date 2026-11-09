@@ -84,18 +84,21 @@ def probe_duration(src: str) -> float | None:
         return None
 
 
-def time_opts(args: list[str]) -> dict[str, float]:
+def time_opts(args: list[str]) -> dict[str, float] | None:
+    """The -ss/-t/-to values; None when one is not a time parse_time reads (e.g. 5s)."""
     opts = {}
     for i, a in enumerate(args[:-1]):
         if a in ("-ss", "-t", "-to"):
             v = parse_time(args[i + 1])
-            if v is not None:
-                opts[a] = v
+            if v is None:
+                return None
+            opts[a] = v
     return opts
 
 
 def total_duration(args: list[str]) -> float | None:
-    """Output duration: the first input's, cut by its own and the output's -ss/-t/-to."""
+    """Output duration: the first input's, cut by its own and the output's -ss/-t/-to
+    (-t taking priority over -to, as in ffmpeg)."""
     inputs = [i for i, a in enumerate(args[:-1]) if a == "-i"]
     if not inputs:
         return None
@@ -104,17 +107,20 @@ def total_duration(args: list[str]) -> float | None:
     if dur is None:
         return None
     inp = time_opts(args[1:first])  # options before the first -i belong to that input
+    out = time_opts(args[inputs[-1] + 2:])  # options after the last input
+    if inp is None or out is None:
+        return None
     dur -= inp.get("-ss", 0.0)
-    if "-to" in inp:
-        dur = min(dur, inp["-to"] - inp.get("-ss", 0.0))
     if "-t" in inp:
         dur = min(dur, inp["-t"])
-    out = time_opts(args[inputs[-1] + 2:])  # options after the last input
-    if "-to" in out:
-        dur = min(dur, out["-to"])
-    dur -= out.get("-ss", 0.0)
+    elif "-to" in inp:
+        dur = min(dur, inp["-to"] - inp.get("-ss", 0.0))
     if "-t" in out:
-        dur = min(dur, out["-t"])
+        dur = min(dur - out.get("-ss", 0.0), out["-t"])
+    elif "-to" in out:
+        dur = min(dur, out["-to"]) - out.get("-ss", 0.0)
+    else:
+        dur -= out.get("-ss", 0.0)
     return dur if dur > 0 else None
 
 

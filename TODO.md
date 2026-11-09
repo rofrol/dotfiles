@@ -59,6 +59,16 @@ Follow-ups for the tools configured in this dotfiles repository.
 
 ## Next, in order
 
+- [ ] scripts: bluray-remux names and flags audio tracks. Requested by the
+  user 2026-11-09 ("fix bluray-remux, ask the agents, and see whether
+  mkvpropedit is needed on the films in ~/Movies to fix them too"). Seen on
+  A_NEW_HOPE.mkv and EMPIRE_STRIKES_BACK.mkv: three "eng" audio tracks
+  (TrueHD 7.1, AC3 5.1, AC3 stereo audio description), all default=1, none
+  named, so a player may pick the audio description. Name tracks from their
+  properties, keep only the first audio track default, and take an option
+  marking a track as audio description or commentary. Then fix the existing
+  films' headers with mkvpropedit.
+
 - [ ] Show the previous handoff note to the user after a takeover (skills
   `todo` and `handoff`). Approved by the user 2026-10-16 (herdr-bend
   decisions d-f5cs3xm5, d-3t7iup5f, d-hlrc3pjw; consult round

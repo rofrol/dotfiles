@@ -16,11 +16,11 @@ allow-list still ignores; the pre-commit hook (`scripts/dotfiles-setup-filters.s
 refuses a commit while one is.
 
 In a worktree of this repository, mise refuses the worktree's copy of
-`.config/mise/config.toml` as untrusted, so its shims fail there: `node`,
-and everything that runs on it (pi, the consult round's model calls,
-"names no node executable", "no OpenRouter token from pi"). Run those from
-outside the worktree, e.g. `git -C <worktree> diff | consult round ...`
-started from another directory; never `mise trust` the copy.
+`.config/mise/config.toml` as untrusted (in HOME the same file is mise's
+global config), so its shims fail there: `node` and everything that runs
+on it, such as pi ("names no node executable"). Run those from outside the
+worktree; never `mise trust` the copy. `consult round` handles this itself
+since agent-kit 00dd16d: its model calls start in $HOME.
 
 That one copy, and the global agent rules that pi and Claude Code read, live in
 the `rofrol/agent-kit` clone at `~/personal_projects/agent-kit`: `.agents/skills/*`,

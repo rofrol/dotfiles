@@ -15,6 +15,13 @@ there (a `~/.claude/skills` link only when the skill's one copy is in
 allow-list still ignores; the pre-commit hook (`scripts/dotfiles-setup-filters.sh`)
 refuses a commit while one is.
 
+In a worktree of this repository, mise refuses the worktree's copy of
+`.config/mise/config.toml` as untrusted, so its shims fail there: `node`,
+and everything that runs on it (pi, the consult round's model calls,
+"names no node executable", "no OpenRouter token from pi"). Run those from
+outside the worktree, e.g. `git -C <worktree> diff | consult round ...`
+started from another directory; never `mise trust` the copy.
+
 That one copy, and the global agent rules that pi and Claude Code read, live in
 the `rofrol/agent-kit` clone at `~/personal_projects/agent-kit`: `.agents/skills/*`,
 `.pi/agent/AGENTS.md` and `.claude/CLAUDE.md` here are links into it. Clone it

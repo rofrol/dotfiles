@@ -99,7 +99,8 @@ done
 if [ -n "$subs" ]; then set -- "$@" --subtitle-tracks "$subs"; else set -- "$@" --no-subtitles; fi
 set -- "$@" "$playlist"
 
-echo "playlist $playlist: audio $audio (default ${default:-none}), subtitles ${subs:-none} -> $out"
+if [ -n "$desc$comm" ]; then roles="default ${default:-none}"; else roles="default and roles from mkv-audio-roles"; fi
+echo "playlist $playlist: audio $audio ($roles), subtitles ${subs:-none} -> $out"
 if [ -n "$dry" ]; then
 	printf '%s' "$json" | jq -r '.tracks[] | "  track \(.id): \(.type) \(.codec) \(.properties.audio_channels | if . then "\(.)ch " else "" end)\(.properties.language // "und")"'
 	jq -rn '"mkvmerge " + ($ARGS.positional | @sh)' --args -- "$@"

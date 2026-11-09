@@ -25,8 +25,9 @@ default. Little extra speech over a similar bed is another mix of the same
 film (e.g. the AC-3 core of a TrueHD track). Anything else is reported as
 unclear and gets no role; a commentary is only reported, since no labelled
 commentary sample has calibrated it yet. Only the main track stays default.
-Tracks that already carry a visual-impaired or commentary flag are left as
-they are.
+Tracks that already carry a visual-impaired or commentary flag keep their
+name and flags (only their default flag is cleared) and are never the main
+track.
 
 Usage: mkv-audio-roles [-n] FILE.mkv
   -n  print the measurements and the plan, change nothing.
@@ -59,7 +60,8 @@ DIALOGUE_PAD = 15
 # 5.1 cores of both and the second 5.1 mix of The Passion of the Christ
 # (extra speech <= 0.04, similarity >= 0.95). No commentary sample.
 AD_EXTRA = 0.08  # share of a window with speech the main dialogue lacks
-AD_WINDOWS = 0.5  # share of windows that must reach AD_EXTRA
+AD_WINDOWS = 0.35  # share of windows that must reach AD_EXTRA: 3 of 8,
+# since dialogue-heavy windows leave a narrator no gap (A New Hope: 5 of 8)
 SAME_EXTRA = 0.04  # median extra speech of another mix of the same film
 SIMILAR = 0.5  # median envelope correlation of a similar film bed
 BED_DB = 6.0  # largest median level difference of the film bed, in dB
@@ -86,12 +88,23 @@ def audio_tracks(path: str) -> list[dict]:
     return tracks
 
 
+def center_layouts() -> set[str]:
+    """ffmpeg's standard layouts that have a front center channel."""
+    names = set()
+    for line in run(["ffmpeg", "-hide_banner", "-layouts"]).decode().split("Standard channel layouts:")[1].splitlines():
+        parts = line.split()
+        if len(parts) == 2 and "FC" in parts[1].split("+"):
+            names.add(parts[0])
+    return names
+
+
+CENTER_LAYOUTS: set[str] = set()
+
+
 def decode(path: str, track: dict, start: float, center: bool) -> np.ndarray:
     # The center channel carries a film's dialogue; a narrator mixed into
     # a 2.0 track is in both channels, so other tracks are downmixed.
-    # ffmpeg's layouts without a front center; "mono" is FC itself.
-    layout = track["layout"].split("(")[0]
-    has_center = layout not in ("", "stereo", "2.1", "2_1", "2_2", "quad", "downmix") and "channels" not in layout
+    has_center = track["layout"] in CENTER_LAYOUTS
     mix = ["-af", "pan=mono|c0=FC"] if center and has_center else ["-ac", "1"]
     return np.frombuffer(
         run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
@@ -127,9 +140,10 @@ def envelope(samples: np.ndarray, frames: int) -> np.ndarray:
 def best_lag(a: np.ndarray, b: np.ndarray) -> int:
     def corr(lag: int) -> float:
         x, y = (a[lag:], b[: len(b) - lag]) if lag >= 0 else (a[:lag], b[-lag:])
-        return float(np.corrcoef(x.ravel(), y.ravel())[0, 1])
+        value = float(np.corrcoef(x.ravel(), y.ravel())[0, 1])
+        return value if np.isfinite(value) else -1.0  # a constant (silent) span
 
-    return max(range(-MAX_LAG, MAX_LAG + 1), key=corr)
+    return max(range(-MAX_LAG, MAX_LAG + 1), key=lambda lag: (corr(lag), -abs(lag)))
 
 
 def shift(mask: np.ndarray, lag: int) -> np.ndarray:
@@ -181,11 +195,13 @@ def measure(path: str, main: dict, extra: dict, model) -> list[dict]:
 
 
 def classify(windows: list[dict]) -> str:
+    # Only windows where every measure is defined count as evidence.
+    windows = [w for w in windows if np.isfinite(w["similarity"]) and np.isfinite(w["bed_db"])]
     if len(windows) < len(POSITIONS) // 2:
-        return "unclear: too few windows"
+        return "unclear: too few windows with film sound"
     extra = np.array([w["extra"] for w in windows])
-    similarity = float(np.nanmedian([w["similarity"] for w in windows]))
-    bed_db = float(np.nanmedian([w["bed_db"] for w in windows]))
+    similarity = float(np.median([w["similarity"] for w in windows]))
+    bed_db = float(np.median([w["bed_db"] for w in windows]))
     if not abs(bed_db) <= BED_DB:
         return f"unclear: film bed {bed_db:+.1f} dB against the main track" + (
             ", maybe commentary" if (extra >= AD_EXTRA).mean() >= AD_WINDOWS else "")
@@ -207,7 +223,14 @@ def main() -> None:
     tracks = audio_tracks(args.file)
     if not tracks:
         sys.exit(f"mkv-audio-roles: no audio in {args.file}")
-    main_track = max(tracks, key=lambda t: t["properties"].get("audio_channels", 0))  # first of the widest
+    def flagged(track: dict) -> bool:
+        return bool(track["properties"].get("flag_visual_impaired") or track["properties"].get("flag_commentary"))
+
+    candidates = [t for t in tracks if not flagged(t)]
+    if not candidates:
+        sys.exit(f"mkv-audio-roles: every audio track in {args.file} is flagged; nothing to compare with")
+    main_track = max(candidates, key=lambda t: t["properties"].get("audio_channels", 0))  # first of the widest
+    CENTER_LAYOUTS.update(center_layouts())
     language = main_track["properties"].get("language")
     model = load_silero_vad()
 
@@ -221,18 +244,17 @@ def main() -> None:
             if not props.get("default_track"):
                 edits += [*selector, "--set", "flag-default=1"]
             continue
-        flagged = props.get("flag_visual_impaired") or props.get("flag_commentary")
         if props.get("language") != language:
             print(f"{label}: other language, not compared")
             role = None
         else:
             windows = measure(args.file, main_track, track, model)
             role = classify(windows)
-            print(f"{label}: {role}" + (" (already flagged, left as it is)" if flagged else ""))
+            print(f"{label}: {role}" + (" (already flagged, keeps its name and flags)" if flagged(track) else ""))
             for w in windows:
                 print(f"  at {w['start'] / 60:5.1f} min: lag {w['lag_ms']:+4d} ms, dialogue {w['dialogue']:.2f},"
                       f" speech {w['speech']:.2f}, extra speech {w['extra']:.2f}, similarity {w['similarity']:.2f}, bed {w['bed_db']:+.1f} dB")
-        if role == "audio description" and not flagged:
+        if role == "audio description" and not flagged(track):
             edits += [*selector, "--set", "name=Audio description", "--set", "flag-visual-impaired=1"]
         if props.get("default_track"):
             edits += [*selector, "--set", "flag-default=0"]

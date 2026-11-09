@@ -59,15 +59,15 @@ Follow-ups for the tools configured in this dotfiles repository.
 
 ## Next, in order
 
-- [ ] scripts: bluray-remux names and flags audio tracks. Requested by the
-  user 2026-11-09 ("fix bluray-remux, ask the agents, and see whether
-  mkvpropedit is needed on the films in ~/Movies to fix them too"). Seen on
-  A_NEW_HOPE.mkv and EMPIRE_STRIKES_BACK.mkv: three "eng" audio tracks
-  (TrueHD 7.1, AC3 5.1, AC3 stereo audio description), all default=1, none
-  named, so a player may pick the audio description. Name tracks from their
-  properties, keep only the first audio track default, and take an option
-  marking a track as audio description or commentary. Then fix the existing
-  films' headers with mkvpropedit.
+- [ ] Movies: fix the audio track headers of the existing films with
+  mkvpropedit, as `bluray-remux -d/-c` now does for new remuxes (the user,
+  2026-11-09: "see whether mkvpropedit is needed on the films in ~/Movies to
+  fix them too"). Seen: EMPIRE_STRIKES_BACK.mkv and A_NEW_HOPE.mkv (and its
+  _HEVC copy) have TrueHD 7.1, AC-3 5.1 and AC-3 2.0, all default=1, none
+  named; the 2.0 track of A New Hope is audio description (transcribed).
+  PASJA_2004.mkv has two unnamed default Opus 5.1 tracks. Identify each
+  extra track by transcribing a minute of it, then set name, flag-default
+  and flag-visual-impaired/flag-commentary, and check with mkvmerge -J.
 
 - [ ] Show the previous handoff note to the user after a takeover (skills
   `todo` and `handoff`). Approved by the user 2026-10-16 (herdr-bend

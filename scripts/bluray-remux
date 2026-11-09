@@ -3,15 +3,43 @@
 # the video, the chapters, and the English and Polish audio and subtitles,
 # whichever the disc has. The main playlist is the first line of
 # bluray-playlists (most tracks, then longest).
-# Usage: bluray-remux [-n] [DISC [OUT.mkv | DIR]]
+# Usage: bluray-remux [-n] [-d ID]... [-c ID]... [DISC [OUT.mkv | DIR]]
 #   DISC contains BDMV/ (default: .), OUT defaults to ./<DISC name>.mkv;
 #   an existing DIR (or a path ending in /) gets DIR/<DISC name>.mkv;
-#   -n prints what it would do and writes nothing.
+#   -n lists the playlist's tracks with their ids, prints the mkvmerge
+#   command and writes nothing;
+#   -d ID marks audio track ID as audio description, -c ID as commentary
+#   (ids as -n lists them): the track is named so, gets the visual-impaired
+#   or commentary flag and is never the default.
+# Only the first unmarked audio track is default; a disc gives every track
+# the default flag, so a player could otherwise pick the audio description.
+# A disc does not say which track is an audio description or commentary
+# (all are e.g. "eng"; an extra stereo track often is one): listen to it, or
+# transcribe a minute of it, before marking it. Other tracks keep no name,
+# since players show language, codec and channels themselves, and a codec
+# name would be wrong after hevc-encode re-encodes the audio.
 # Needs mkvmerge (brew install mkvtoolnix), jq and bluray-playlists.
 set -eu
 
+usage() { sed -n '2,/^set -eu/s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+die() { echo "bluray-remux: $*" >&2; exit 1; }
+
 dry=
-[ "${1:-}" = -n ] && { dry=1; shift; }
+desc=
+comm=
+while getopts nd:c: opt; do
+	case $opt in
+		n) dry=1 ;;
+		d|c)
+			case $OPTARG in ''|*[!0-9]*|0?*) die "-$opt needs a track id, got '$OPTARG'" ;; esac
+			if [ "$opt" = d ]; then desc="$desc $OPTARG "; else comm="$comm $OPTARG "; fi
+			;;
+		*) usage ;;
+	esac
+done
+shift $((OPTIND - 1))
+[ $# -le 2 ] || usage
+
 disc=${1:-.}
 name=$(basename "$(cd "$disc" && pwd)")
 out=${2:-.}
@@ -21,7 +49,7 @@ case $out in
 esac
 
 playlist=$(bluray-playlists "$disc" | head -n 1 | cut -f 3)
-[ -n "$playlist" ] || { echo "bluray-remux: no playlist in $disc" >&2; exit 1; }
+[ -n "$playlist" ] || die "no playlist in $disc"
 json=$(mkvmerge -J "$playlist")
 
 # Track ids of one type in English or Polish (ISO 639-2, or IETF tags).
@@ -37,27 +65,52 @@ audio=$(ids audio)
 subs=$(ids subtitles)
 if [ -z "$audio" ]; then
 	langs=$(printf '%s' "$json" | jq -r '[.tracks[] | select(.type == "audio") | .properties.language] | unique | join(" ")')
-	echo "bluray-remux: no English or Polish audio in $playlist (audio: $langs)" >&2
-	exit 1
+	die "no English or Polish audio in $playlist (audio: $langs)"
 fi
 
+# Every marked id must be a selected audio track, and only one of the two.
+for id in $desc $comm; do
+	case ",$audio," in *",$id,"*) ;; *) die "track $id is not a selected audio track (audio: $audio)" ;; esac
+	case "$desc" in *" $id "*) case "$comm" in *" $id "*) die "track $id is marked both -d and -c" ;; esac ;; esac
+done
+
+# Track options go before the playlist they apply to.
 set -- -o "$out" --audio-tracks "$audio"
+default=
+for id in $(printf '%s' "$audio" | tr , ' '); do
+	case "$desc" in
+		*" $id "*)
+			set -- "$@" --track-name "$id:Audio description" --visual-impaired-flag "$id:1" --default-track-flag "$id:0"
+			continue ;;
+	esac
+	case "$comm" in
+		*" $id "*)
+			set -- "$@" --track-name "$id:Commentary" --commentary-flag "$id:1" --default-track-flag "$id:0"
+			continue ;;
+	esac
+	if [ -z "$default" ]; then
+		default=$id
+		set -- "$@" --default-track-flag "$id:1"
+	else
+		set -- "$@" --default-track-flag "$id:0"
+	fi
+done
 if [ -n "$subs" ]; then set -- "$@" --subtitle-tracks "$subs"; else set -- "$@" --no-subtitles; fi
 set -- "$@" "$playlist"
 
-[ ! -e "$out" ] || { echo "bluray-remux: $out exists; remove it or give another OUT" >&2; exit 1; }
-echo "playlist $playlist: audio $audio, subtitles ${subs:-none} -> $out"
+echo "playlist $playlist: audio $audio (default ${default:-none}), subtitles ${subs:-none} -> $out"
 if [ -n "$dry" ]; then
-	echo "mkvmerge $*"
+	printf '%s' "$json" | jq -r '.tracks[] | "  track \(.id): \(.type) \(.codec) \(.properties.audio_channels | if . then "\(.)ch " else "" end)\(.properties.language // "und")"'
+	jq -rn '"mkvmerge " + ($ARGS.positional | @sh)' --args -- "$@"
 	exit 0
 fi
+[ ! -e "$out" ] || die "$out exists; remove it or give another OUT"
 
 # The playlist's size bounds the output (dropped tracks make it smaller).
 need=$(printf '%s' "$json" | jq '.container.properties.playlist_size // 0')
 free=$(df -k "$(dirname "$out")" | awk 'NR == 2 { print $4 * 1024 }')
 if [ "$free" -lt "$need" ]; then
-	echo "bluray-remux: $(dirname "$out") has $((free >> 30)) GiB free, the playlist is $((need >> 30)) GiB; give OUT on another disk" >&2
-	exit 1
+	die "$(dirname "$out") has $((free >> 30)) GiB free, the playlist is $((need >> 30)) GiB; give OUT on another disk"
 fi
 
 # mkvmerge exits 1 on warnings (the file is written), 2 on errors.

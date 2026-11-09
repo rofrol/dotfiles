@@ -1,0 +1,256 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["numpy", "silero-vad"]
+# ///
+"""Find audio description tracks in an MKV by listening, and flag them.
+
+A Blu-ray says nothing about which audio track is an audio description
+(AD): all are e.g. "eng" and all are default. An AD track is the film's
+own mix with a narrator speaking in the gaps of the dialogue. So each
+extra audio track in the main track's language is compared with the main
+track (the first one with the most channels) on windows spread over the
+film:
+
+- similarity: correlation of log band-energy envelopes, lag-searched,
+  measured where the extra track has no speech the main track lacks; the
+  same film mix scores high, a commentary over a ducked film low;
+- extra speech: the share of time the extra track has speech (Silero VAD)
+  while the main track's dialogue (its center channel, else its mono
+  downmix) has none.
+
+A track with extra speech in most windows over a similar film bed is AD:
+it gets the name "Audio description", the visual-impaired flag and no
+default. Little extra speech over a similar bed is another mix of the same
+film (e.g. the AC-3 core of a TrueHD track). Anything else is reported as
+unclear and gets no role; a commentary is only reported, since no labelled
+commentary sample has calibrated it yet. Only the main track stays default.
+Tracks that already carry a visual-impaired or commentary flag are left as
+they are.
+
+Usage: mkv-audio-roles [-n] FILE.mkv
+  -n  print the measurements and the plan, change nothing.
+Needs ffmpeg, ffprobe, mkvmerge and mkvpropedit.
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+
+import numpy as np
+import torch
+from silero_vad import get_speech_timestamps, load_silero_vad
+
+RATE = 16_000
+HOP = 320  # 20 ms frames
+WINDOW = 60.0  # seconds per window
+# Windows sit inside the film, away from the opening and the end credits.
+POSITIONS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8)
+MAX_LAG = 25  # frames: +-500 ms between tracks (rounding of edits, delays)
+# The main track's dialogue widened by this many frames on each side, so
+# that VAD boundary jitter does not count as extra speech.
+DIALOGUE_PAD = 15
+
+# Calibrated on 8 windows of five labelled tracks (2026-11-09): the AC-3 2.0
+# AD of The Empire Strikes Back (extra speech 0.17-0.68 in 8 windows) and of
+# A New Hope (0.20-0.68 in 5 windows, 0.00-0.05 in the 3 dialogue-heavy
+# ones), film bed -1.5 to -8.5 dB, similarity median 0.90-0.91; the AC-3
+# 5.1 cores of both and the second 5.1 mix of The Passion of the Christ
+# (extra speech <= 0.04, similarity >= 0.95). No commentary sample.
+AD_EXTRA = 0.08  # share of a window with speech the main dialogue lacks
+AD_WINDOWS = 0.5  # share of windows that must reach AD_EXTRA
+SAME_EXTRA = 0.04  # median extra speech of another mix of the same film
+SIMILAR = 0.5  # median envelope correlation of a similar film bed
+BED_DB = 6.0  # largest median level difference of the film bed, in dB
+
+
+def run(command: list[str]) -> bytes:
+    return subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout
+
+
+def audio_tracks(path: str) -> list[dict]:
+    info = json.loads(run(["mkvmerge", "-J", path]))
+    probe = json.loads(
+        run(["ffprobe", "-v", "error", "-select_streams", "a",
+             "-show_entries", "stream=channel_layout:format=duration",
+             "-of", "json", path])
+    )
+    layouts = [s.get("channel_layout", "") for s in probe["streams"]]
+    duration = float(probe["format"]["duration"])
+    tracks = [t for t in info["tracks"] if t["type"] == "audio"]
+    for index, track in enumerate(tracks):
+        track["audio_index"] = index
+        track["layout"] = layouts[index]
+        track["duration"] = duration
+    return tracks
+
+
+def decode(path: str, track: dict, start: float, center: bool) -> np.ndarray:
+    # The center channel carries a film's dialogue; a narrator mixed into
+    # a 2.0 track is in both channels, so other tracks are downmixed.
+    # ffmpeg's layouts without a front center; "mono" is FC itself.
+    layout = track["layout"].split("(")[0]
+    has_center = layout not in ("", "stereo", "2.1", "2_1", "2_2", "quad", "downmix") and "channels" not in layout
+    mix = ["-af", "pan=mono|c0=FC"] if center and has_center else ["-ac", "1"]
+    return np.frombuffer(
+        run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+             "-ss", f"{start:.3f}", "-t", f"{WINDOW}", "-i", path,
+             "-map", f"0:a:{track['audio_index']}", "-vn", *mix,
+             "-ar", str(RATE), "-f", "f32le", "-"]),
+        dtype=np.float32,
+    ).copy()
+
+
+def speech_frames(model, samples: np.ndarray, frames: int) -> np.ndarray:
+    mask = np.zeros(frames, dtype=bool)
+    for span in get_speech_timestamps(torch.from_numpy(samples), model, sampling_rate=RATE):
+        mask[span["start"] // HOP: span["end"] // HOP + 1] = True
+    return mask
+
+
+def envelope(samples: np.ndarray, frames: int) -> np.ndarray:
+    """Log energy in 16 bands of 100-4000 Hz per 20 ms frame."""
+    padded = np.zeros(frames * HOP + HOP)
+    padded[: len(samples)] = samples[: frames * HOP + HOP]
+    blocks = np.lib.stride_tricks.sliding_window_view(padded, 2 * HOP)[::HOP][:frames]
+    spectrum = np.abs(np.fft.rfft(blocks * np.hanning(2 * HOP), axis=1)) ** 2
+    freqs = np.fft.rfftfreq(2 * HOP, 1 / RATE)
+    edges = np.geomspace(100, 4000, 17)
+    bands = np.stack(
+        [spectrum[:, (freqs >= lo) & (freqs < hi)].sum(axis=1) for lo, hi in zip(edges, edges[1:])],
+        axis=1,
+    )
+    return np.log(bands + 1e-9)
+
+
+def best_lag(a: np.ndarray, b: np.ndarray) -> int:
+    def corr(lag: int) -> float:
+        x, y = (a[lag:], b[: len(b) - lag]) if lag >= 0 else (a[:lag], b[-lag:])
+        return float(np.corrcoef(x.ravel(), y.ravel())[0, 1])
+
+    return max(range(-MAX_LAG, MAX_LAG + 1), key=corr)
+
+
+def shift(mask: np.ndarray, lag: int) -> np.ndarray:
+    """Main-track frames moved onto the extra track's timeline."""
+    out = np.zeros_like(mask)
+    if lag >= 0:
+        out[: len(mask) - lag] = mask[lag:]
+    else:
+        out[-lag:] = mask[:lag]
+    return out
+
+
+def measure(path: str, main: dict, extra: dict, model) -> list[dict]:
+    windows = []
+    for position in POSITIONS:
+        start = main["duration"] * position
+        dialogue_samples = decode(path, main, start, center=True)
+        main_samples = decode(path, main, start, center=False)
+        extra_samples = decode(path, extra, start, center=False)
+        frames = min(len(dialogue_samples), len(main_samples), len(extra_samples)) // HOP - 1
+        if frames < MAX_LAG * 4:
+            continue
+        main_env, extra_env = envelope(main_samples, frames), envelope(extra_samples, frames)
+        lag = best_lag(main_env, extra_env)
+        dialogue = shift(speech_frames(model, dialogue_samples, frames), lag)
+        dialogue = np.convolve(dialogue, np.ones(2 * DIALOGUE_PAD + 1), mode="same") > 0
+        speech = speech_frames(model, extra_samples, frames)
+        added = speech & ~dialogue
+        # Envelope similarity where the extra track adds no speech.
+        aligned = np.roll(main_env, -lag, axis=0)
+        keep = ~added
+        keep[: MAX_LAG] = keep[-MAX_LAG:] = False
+        similarity = float(np.corrcoef(aligned[keep].ravel(), extra_env[keep].ravel())[0, 1]) if keep.sum() > 50 else float("nan")
+        # Level of the film bed against the main track where neither speaks:
+        # an AD keeps the film's level, a commentary ducks it.
+        bed = keep & ~speech & ~dialogue
+        level = (np.log(np.exp(extra_env[bed]).sum(axis=1)) - np.log(np.exp(aligned[bed]).sum(axis=1))) if bed.sum() > 50 else None
+        bed_db = float(np.median(level) * 10 / np.log(10)) if level is not None else float("nan")
+        windows.append({
+            "start": start,
+            "lag_ms": lag * HOP * 1000 // RATE,
+            "dialogue": float(dialogue.mean()),
+            "speech": float(speech.mean()),
+            "extra": float(added.mean()),
+            "similarity": similarity,
+            "bed_db": bed_db,
+        })
+    return windows
+
+
+def classify(windows: list[dict]) -> str:
+    if len(windows) < len(POSITIONS) // 2:
+        return "unclear: too few windows"
+    extra = np.array([w["extra"] for w in windows])
+    similarity = float(np.nanmedian([w["similarity"] for w in windows]))
+    bed_db = float(np.nanmedian([w["bed_db"] for w in windows]))
+    if not abs(bed_db) <= BED_DB:
+        return f"unclear: film bed {bed_db:+.1f} dB against the main track" + (
+            ", maybe commentary" if (extra >= AD_EXTRA).mean() >= AD_WINDOWS else "")
+    if similarity >= SIMILAR and (extra >= AD_EXTRA).mean() >= AD_WINDOWS:
+        return "audio description"
+    if similarity >= SIMILAR and np.median(extra) <= SAME_EXTRA:
+        return "same film"
+    if similarity < SIMILAR and (extra >= AD_EXTRA).mean() >= AD_WINDOWS:
+        return "unclear: maybe commentary"
+    return "unclear"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("-n", action="store_true", help="print only, change nothing")
+    parser.add_argument("file")
+    args = parser.parse_args()
+
+    tracks = audio_tracks(args.file)
+    if not tracks:
+        sys.exit(f"mkv-audio-roles: no audio in {args.file}")
+    main_track = max(tracks, key=lambda t: t["properties"].get("audio_channels", 0))  # first of the widest
+    language = main_track["properties"].get("language")
+    model = load_silero_vad()
+
+    edits = []
+    for track in tracks:
+        props = track["properties"]
+        label = f"track {track['id']} ({track['codec']}, {props.get('audio_channels')}ch, {props.get('language')})"
+        selector = ["--edit", f"track:={props['uid']}"]
+        if track is main_track:
+            print(f"{label}: main")
+            if not props.get("default_track"):
+                edits += [*selector, "--set", "flag-default=1"]
+            continue
+        flagged = props.get("flag_visual_impaired") or props.get("flag_commentary")
+        if props.get("language") != language:
+            print(f"{label}: other language, not compared")
+            role = None
+        else:
+            windows = measure(args.file, main_track, track, model)
+            role = classify(windows)
+            print(f"{label}: {role}" + (" (already flagged, left as it is)" if flagged else ""))
+            for w in windows:
+                print(f"  at {w['start'] / 60:5.1f} min: lag {w['lag_ms']:+4d} ms, dialogue {w['dialogue']:.2f},"
+                      f" speech {w['speech']:.2f}, extra speech {w['extra']:.2f}, similarity {w['similarity']:.2f}, bed {w['bed_db']:+.1f} dB")
+        if role == "audio description" and not flagged:
+            edits += [*selector, "--set", "name=Audio description", "--set", "flag-visual-impaired=1"]
+        if props.get("default_track"):
+            edits += [*selector, "--set", "flag-default=0"]
+
+    if not edits:
+        print("nothing to change")
+        return
+    command = ["mkvpropedit", "-q", args.file, *edits]
+    print(" ".join(command))
+    if args.n:
+        return
+    subprocess.run(command, check=True)
+    after = [t for t in json.loads(run(["mkvmerge", "-J", args.file]))["tracks"] if t["type"] == "audio"]
+    for track in after:
+        p = track["properties"]
+        print(f"now track {track['id']}: default={p.get('default_track')} visual_impaired={p.get('flag_visual_impaired', False)}"
+              f" name={p.get('track_name', '-')}")
+
+
+if __name__ == "__main__":
+    main()

@@ -10,15 +10,16 @@
 #   command and writes nothing;
 #   -d ID marks audio track ID as audio description, -c ID as commentary
 #   (ids as -n lists them): the track is named so, gets the visual-impaired
-#   or commentary flag and is never the default.
+#   or commentary flag and is never the default. Without -d and -c,
+#   mkv-audio-roles listens to the output and flags audio description
+#   itself (a disc does not say which track is one: all are e.g. "eng").
 # Only the first unmarked audio track is default; a disc gives every track
 # the default flag, so a player could otherwise pick the audio description.
-# A disc does not say which track is an audio description or commentary
-# (all are e.g. "eng"; an extra stereo track often is one): listen to it, or
-# transcribe a minute of it, before marking it. Other tracks keep no name,
-# since players show language, codec and channels themselves, and a codec
-# name would be wrong after hevc-encode re-encodes the audio.
-# Needs mkvmerge (brew install mkvtoolnix), jq and bluray-playlists.
+# Other tracks keep no name, since players show language, codec and
+# channels themselves, and a codec name would be wrong after hevc-encode
+# re-encodes the audio.
+# Needs mkvmerge (brew install mkvtoolnix), jq, bluray-playlists and
+# mkv-audio-roles.
 set -eu
 
 usage() { sed -n '2,/^set -eu/s/^# \{0,1\}//p' "$0" >&2; exit 2; }
@@ -102,6 +103,7 @@ echo "playlist $playlist: audio $audio (default ${default:-none}), subtitles ${s
 if [ -n "$dry" ]; then
 	printf '%s' "$json" | jq -r '.tracks[] | "  track \(.id): \(.type) \(.codec) \(.properties.audio_channels | if . then "\(.)ch " else "" end)\(.properties.language // "und")"'
 	jq -rn '"mkvmerge " + ($ARGS.positional | @sh)' --args -- "$@"
+	[ -n "$desc$comm" ] || echo "then: mkv-audio-roles '$out'"
 	exit 0
 fi
 [ ! -e "$out" ] || die "$out exists; remove it or give another OUT"
@@ -115,3 +117,4 @@ fi
 
 # mkvmerge exits 1 on warnings (the file is written), 2 on errors.
 mkvmerge "$@" || [ $? -eq 1 ]
+[ -n "$desc$comm" ] || "$(dirname "$0")/mkv-audio-roles" "$out"

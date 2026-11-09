@@ -59,31 +59,14 @@ Follow-ups for the tools configured in this dotfiles repository.
 
 ## Next, in order
 
-- [ ] scripts: detect audio description automatically, without -d/-c (the
-  user, 2026-11-09: "I don't want to pass -d or -c. I want it automagic?
-  ask the models"). New uv script mkv-audio-roles analyses an MKV after
-  muxing (also the existing films) and sets names/flags with mkvpropedit;
-  bluray-remux calls it unless -d/-c override. Consult round
-  20261109-035819-d709: analyse the MKV, keep -d/-c, unclear means no role.
-  Signals per same-language extra track vs the main track, on windows
-  spread over the film: lag-searched envelope correlation, and speech by
-  Silero VAD that the main track's center channel lacks (AD = film mix plus
-  a narrator in the dialogue gaps). Calibrate on the labelled tracks:
-  A New Hope and Empire a2 (AC-3 core) and a3 (AD), Pasja a2 (other mix).
-  No commentary sample yet, so commentary is only reported, never set.
-  Runs before the A New Hope item, which waits for its encode.
-
-- [ ] Movies: fix the audio track headers of A_NEW_HOPE.mkv and
-  A_NEW_HOPE_HEVC.mkv with mkvpropedit once the running hevc-encode of it
-  ends (the user, 2026-11-09: "see whether mkvpropedit is needed on the
-  films in ~/Movies to fix them too"; for the _HEVC copy "describe and
-  flag"): track a1 default, a2 not default, a3 (AC-3/Opus 2.0, audio
-  description, transcribed) named "Audio description", not default,
-  flag-visual-impaired; check with mkvmerge -J. Done already:
-  EMPIRE_STRIKES_BACK.mkv the same way (its a3 transcribed as audio
-  description), PASJA_2004.mkv a2 not default (its two 5.1 tracks are two
-  mixes of the film, correlation 0.8, not a description or commentary);
-  Cast_Away_2000.mkv has one audio track.
+- [ ] Movies: run `mkv-audio-roles` on A_NEW_HOPE.mkv and
+  A_NEW_HOPE_HEVC.mkv once the running hevc-encode of it ends (the user,
+  2026-11-09: "see whether mkvpropedit is needed on the films in ~/Movies to
+  fix them too"; for the _HEVC copy "describe and flag"); first check the
+  _HEVC file is complete (its duration matches the source). `-n` on
+  A_NEW_HOPE.mkv already plans: a2 not default, a3 "Audio description",
+  visual-impaired, not default. Done already: EMPIRE_STRIKES_BACK.mkv,
+  PASJA_2004.mkv; Cast_Away_2000.mkv has one audio track.
 
 - [ ] Show the previous handoff note to the user after a takeover (skills
   `todo` and `handoff`). Approved by the user 2026-10-16 (herdr-bend

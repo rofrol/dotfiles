@@ -59,6 +59,20 @@ Follow-ups for the tools configured in this dotfiles repository.
 
 ## Next, in order
 
+- [ ] scripts: detect audio description automatically, without -d/-c (the
+  user, 2026-11-09: "I don't want to pass -d or -c. I want it automagic?
+  ask the models"). New uv script mkv-audio-roles analyses an MKV after
+  muxing (also the existing films) and sets names/flags with mkvpropedit;
+  bluray-remux calls it unless -d/-c override. Consult round
+  20261109-035819-d709: analyse the MKV, keep -d/-c, unclear means no role.
+  Signals per same-language extra track vs the main track, on windows
+  spread over the film: lag-searched envelope correlation, and speech by
+  Silero VAD that the main track's center channel lacks (AD = film mix plus
+  a narrator in the dialogue gaps). Calibrate on the labelled tracks:
+  A New Hope and Empire a2 (AC-3 core) and a3 (AD), Pasja a2 (other mix).
+  No commentary sample yet, so commentary is only reported, never set.
+  Runs before the A New Hope item, which waits for its encode.
+
 - [ ] Movies: fix the audio track headers of A_NEW_HOPE.mkv and
   A_NEW_HOPE_HEVC.mkv with mkvpropedit once the running hevc-encode of it
   ends (the user, 2026-11-09: "see whether mkvpropedit is needed on the

@@ -59,15 +59,17 @@ Follow-ups for the tools configured in this dotfiles repository.
 
 ## Next, in order
 
-- [ ] Movies: fix the audio track headers of the existing films with
-  mkvpropedit, as `bluray-remux -d/-c` now does for new remuxes (the user,
-  2026-11-09: "see whether mkvpropedit is needed on the films in ~/Movies to
-  fix them too"). Seen: EMPIRE_STRIKES_BACK.mkv and A_NEW_HOPE.mkv (and its
-  _HEVC copy) have TrueHD 7.1, AC-3 5.1 and AC-3 2.0, all default=1, none
-  named; the 2.0 track of A New Hope is audio description (transcribed).
-  PASJA_2004.mkv has two unnamed default Opus 5.1 tracks. Identify each
-  extra track by transcribing a minute of it, then set name, flag-default
-  and flag-visual-impaired/flag-commentary, and check with mkvmerge -J.
+- [ ] Movies: fix the audio track headers of A_NEW_HOPE.mkv and
+  A_NEW_HOPE_HEVC.mkv with mkvpropedit once the running hevc-encode of it
+  ends (the user, 2026-11-09: "see whether mkvpropedit is needed on the
+  films in ~/Movies to fix them too"; for the _HEVC copy "describe and
+  flag"): track a1 default, a2 not default, a3 (AC-3/Opus 2.0, audio
+  description, transcribed) named "Audio description", not default,
+  flag-visual-impaired; check with mkvmerge -J. Done already:
+  EMPIRE_STRIKES_BACK.mkv the same way (its a3 transcribed as audio
+  description), PASJA_2004.mkv a2 not default (its two 5.1 tracks are two
+  mixes of the film, correlation 0.8, not a description or commentary);
+  Cast_Away_2000.mkv has one audio track.
 
 - [ ] Show the previous handoff note to the user after a takeover (skills
   `todo` and `handoff`). Approved by the user 2026-10-16 (herdr-bend

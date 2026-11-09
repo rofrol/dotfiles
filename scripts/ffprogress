@@ -1,0 +1,291 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Run ffmpeg with a progress bar: percent, encode speed, ETA and finish time.
+
+  ffprogress ffmpeg [FFMPEG ARGS...]
+
+ffmpeg's own status line has no ETA. This wrapper adds `-nostats
+-progress pipe:N` and reads ffmpeg's machine-readable progress from its own
+pipe (fd N), so stdout stays free (ffmpeg may write media to it). ffmpeg's
+stderr (warnings, errors) is passed through line by line above the bar.
+
+The total duration is the first input's duration from ffprobe (only for a
+regular file; never stdin or a pipe), shortened by that input's `-ss`, `-t`,
+`-to` and by the output's (the options after the last input), when given in
+seconds or [HH:]MM:SS[.frac]; when it is unknown the bar shows elapsed output
+time only.
+
+ETA uses the encode speed over the last 10 minutes of wall time (x265 speed
+varies several times between scenes); after ffmpeg was paused (kill -STOP)
+the ETA is too high until 10 minutes after it resumed. The ffmpeg PID is
+printed at start: pause and resume that PID, not this wrapper's. Ctrl-C
+reaches ffmpeg directly (same process group) and the wrapper waits for it;
+TERM and HUP sent to the wrapper are passed on to ffmpeg, also when they
+arrive while it starts.
+The exit status is ffmpeg's (128+N when a signal N killed it).
+When stderr is not a terminal, a plain status line is printed every minute.
+"""
+
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+
+WINDOW = 600.0  # seconds of wall time for the ETA speed
+PLAIN_EVERY = 60.0  # seconds between status lines when stderr is not a terminal
+
+
+def parse_time(s: str) -> float | None:
+    """ffmpeg time duration: seconds, or [HH:]MM:SS[.frac]; a unit suffix is unsupported."""
+    try:
+        parts = [float(p) for p in s.split(":")]
+    except ValueError:
+        return None
+    if not 1 <= len(parts) <= 3:
+        return None
+    v = 0.0
+    for p in parts:
+        v = v * 60 + p
+    return v
+
+
+def fmt_dur(sec: float) -> str:
+    sec = max(0, int(sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02}:{s:02}"
+
+
+def probe_duration(src: str) -> float | None:
+    """The duration of a regular file, from ffprobe; None for anything else.
+
+    A KeyboardInterrupt (Ctrl-C while ffprobe runs) propagates."""
+    try:
+        if not os.path.isfile(src):
+            return None
+    except ValueError:
+        return None
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", src],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+    )
+    if r.returncode < 0:  # ffprobe was killed: Ctrl-C reached it before the wrapper
+        raise KeyboardInterrupt
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        return None
+
+
+def time_opts(args: list[str]) -> dict[str, float]:
+    opts = {}
+    for i, a in enumerate(args[:-1]):
+        if a in ("-ss", "-t", "-to"):
+            v = parse_time(args[i + 1])
+            if v is not None:
+                opts[a] = v
+    return opts
+
+
+def total_duration(args: list[str]) -> float | None:
+    """Output duration: the first input's, cut by its own and the output's -ss/-t/-to."""
+    inputs = [i for i, a in enumerate(args[:-1]) if a == "-i"]
+    if not inputs:
+        return None
+    first = inputs[0]
+    dur = probe_duration(args[first + 1])
+    if dur is None:
+        return None
+    inp = time_opts(args[1:first])  # options before the first -i belong to that input
+    dur -= inp.get("-ss", 0.0)
+    if "-to" in inp:
+        dur = min(dur, inp["-to"] - inp.get("-ss", 0.0))
+    if "-t" in inp:
+        dur = min(dur, inp["-t"])
+    out = time_opts(args[inputs[-1] + 2:])  # options after the last input
+    if "-to" in out:
+        dur = min(dur, out["-to"])
+    dur -= out.get("-ss", 0.0)
+    if "-t" in out:
+        dur = min(dur, out["-t"])
+    return dur if dur > 0 else None
+
+
+class Bar:
+    def __init__(self):
+        self.tty = sys.stderr.isatty()
+        self.lock = threading.Lock()
+        self.line = ""
+        self.last_plain = None
+
+    def _show(self):
+        width = shutil.get_terminal_size().columns
+        if width < 20:  # 0 from some ptys, or too narrow to show anything
+            width = 80
+        sys.stderr.write("\r\033[K" + self.line[: width - 1])
+        sys.stderr.flush()
+
+    def draw(self, text: str):
+        with self.lock:
+            self.line = text
+            if self.tty:
+                self._show()
+                return
+            now = time.monotonic()
+            if self.last_plain is None or now - self.last_plain >= PLAIN_EVERY:
+                self.last_plain = now
+                sys.stderr.write(text + "\n")
+                sys.stderr.flush()
+
+    def message(self, raw: bytes):
+        """An ffmpeg stderr line: print it above the bar, then redraw the bar."""
+        with self.lock:
+            if self.tty:
+                sys.stderr.write("\r\033[K")
+                sys.stderr.flush()
+            sys.stderr.buffer.write(raw if raw.endswith(b"\n") else raw + b"\n")
+            sys.stderr.buffer.flush()
+            if self.tty and self.line:
+                self._show()
+
+    def finish(self):
+        with self.lock:
+            if self.line:
+                sys.stderr.write("\n" if self.tty else self.line + "\n")
+                sys.stderr.flush()
+
+
+def render(total, out_t, fps, elapsed, recent, finished) -> str:
+    speed_avg = out_t / elapsed if elapsed > 0 else 0.0
+    if len(recent) >= 2 and recent[-1][0] > recent[0][0]:
+        speed = (recent[-1][1] - recent[0][1]) / (recent[-1][0] - recent[0][0])
+    else:
+        speed = speed_avg
+    parts = []
+    if total:
+        frac = min(max(out_t / total, 0.0), 1.0)
+        filled = int(frac * 20)
+        parts.append(f"{frac * 100:5.1f}% [{'#' * filled}{'.' * (20 - filled)}]")
+        parts.append(f"{fmt_dur(out_t)}/{fmt_dur(total)}")
+    else:
+        parts.append(fmt_dur(out_t))
+    if fps:
+        parts.append(f"{fps} fps")
+    parts.append(f"{speed:.3f}x (avg {speed_avg:.3f}x)")
+    parts.append(f"elapsed {fmt_dur(elapsed)}")
+    if total and speed > 0 and not finished:
+        left = (total - out_t) / speed
+        # interval: the wall clock (read-only observer): the finish time shown to the user, not a wait.
+        done_at = time.strftime("%a %H:%M", time.localtime(time.time() + left))
+        parts.append(f"ETA {fmt_dur(left)} ({done_at})")
+    return "  ".join(parts)
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        sys.stderr.write(__doc__)
+        return 2
+
+    # Handlers before anything starts, so no signal finds the default action.
+    # Functions, not SIG_IGN: a caught signal is reset to default across exec,
+    # an ignored one would stay ignored in ffmpeg.
+    child = None
+    pending: list[int] = []
+
+    def forward(sig, _frame):
+        if child is None:
+            pending.append(sig)
+            return
+        try:
+            child.send_signal(sig)
+        except ProcessLookupError:
+            pass
+
+    def interrupted(_sig, _frame):
+        if child is None:
+            raise KeyboardInterrupt  # before ffmpeg runs: just stop
+        # ffmpeg is in the same process group and got Ctrl-C itself
+
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGHUP, forward)
+    signal.signal(signal.SIGINT, interrupted)
+
+    try:
+        total = total_duration(args)
+    except KeyboardInterrupt:
+        return 130
+
+    prog_r, prog_w = os.pipe()
+    cmd = [args[0], "-nostats", "-progress", f"pipe:{prog_w}", *args[1:]]
+    try:
+        child = subprocess.Popen(cmd, pass_fds=(prog_w,), stderr=subprocess.PIPE)
+    except OSError as e:
+        os.close(prog_r)
+        sys.stderr.write(f"ffprogress: {args[0]}: {e.strerror}\n")
+        return 127
+    finally:
+        os.close(prog_w)
+    for sig in pending:
+        forward(sig, None)
+
+    sys.stderr.write(f"ffprogress: ffmpeg PID {child.pid} (pause: kill -STOP {child.pid}, resume: kill -CONT {child.pid})\n")
+    sys.stderr.flush()
+
+    bar = Bar()
+
+    def pump_stderr():
+        try:
+            for raw in iter(child.stderr.readline, b""):
+                bar.message(raw)
+        except OSError:
+            # Our stderr is gone: keep draining, or ffmpeg blocks on a full pipe.
+            while child.stderr.read(65536):
+                pass
+
+    pump = threading.Thread(target=pump_stderr, daemon=True)
+    pump.start()
+
+    out_t = 0.0
+    fps = ""
+    started = time.monotonic()
+    recent: deque[tuple[float, float]] = deque()
+    rec: dict[str, str] = {}
+    with os.fdopen(prog_r, "r", errors="replace") as prog:
+        for line in prog:
+            key, _, val = line.strip().partition("=")
+            if key != "progress":
+                rec[key] = val
+                continue
+            elapsed = time.monotonic() - started
+            us = rec.get("out_time_us", "N/A")
+            if us.lstrip("-").isdigit():
+                out_t = max(out_t, int(us) / 1e6)
+            fps = rec.get("fps", fps)
+            recent.append((elapsed, out_t))
+            while elapsed - recent[0][0] > WINDOW:
+                recent.popleft()
+            try:
+                bar.draw(render(total, out_t, fps, elapsed, recent, finished=(val == "end")))
+            except OSError:
+                pass  # our stderr is gone; ffmpeg goes on
+            rec = {}
+
+    rc = child.wait()
+    pump.join()  # ends when ffmpeg's stderr closes, at its exit
+    try:
+        bar.finish()
+    except OSError:
+        pass
+    return 128 - rc if rc < 0 else rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -8,7 +8,9 @@
 # usable, and caffeinate -i keeps it awake until the encode ends. nice 19 alone
 # let x265 take all 10 cores of an M1 Pro (~690% CPU, 89 C, loud fan);
 # taskpolicy -b was quiet but ~30x slower (0.15 fps), and taskpolicy -c utility
-# did not limit it at all. Pause and resume with kill -STOP / -CONT PID.
+# did not limit it at all. ffprogress (beside this script) shows a progress bar
+# with ETA and prints the ffmpeg PID: pause and resume with kill -STOP / -CONT
+# that PID.
 # Usage: hevc-encode [-n] [-S] IN.mkv [OUT.mkv] [-- EXTRA FFMPEG OPTIONS]
 #   OUT defaults to IN with _HEVC before the extension; -n prints the command;
 #   -S leaves out the input's subtitles (e.g. when you keep your own .srt;
@@ -52,7 +54,7 @@ EOF
 
 # $af and $subs are unquoted on purpose: they hold only the fixed option
 # words set above, which contain no glob characters.
-set -- caffeinate -i nice -n 19 ffmpeg -hide_banner -nostdin -i "$in" -map 0 \
+set -- caffeinate -i nice -n 19 "$(dirname "$0")/ffprogress" ffmpeg -hide_banner -nostdin -i "$in" -map 0 \
   -c:v libx265 -pix_fmt yuv420p10le -preset slow -crf 18 \
   -x265-params "pools=4:no-sao=1:aq-mode=3:psy-rd=2.0:psy-rdoq=1.0:log-level=error" \
   $af -c:a libopus -b:a 384k -mapping_family 1 $subs "$@" "$out"

@@ -1,5 +1,10 @@
 {
   "model": "opus",
+  "permissions": {
+    "allow": [
+      "Bash(git -C /Users/romanfrolow/personal_projects/lean-posix push origin refs/tags/pin/*)"
+    ]
+  },
   "hooks": {
     "Stop": [
       {

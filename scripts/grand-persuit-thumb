@@ -22,8 +22,11 @@ magick $tmp/base.png -fill '#c0392b' -draw "rectangle 0,36 $((60+${#num}*50+36))
   -font "$F" -pointsize 112 -fill white -gravity northwest -annotate +44+44 "$num" $tmp/t1.png
 # the logo (grand-persuit/logo.png beside this script), largest, and the tagline
 LOGO=${0:A:h}/grand-persuit/logo.png
-magick $tmp/t1.png \( "$LOGO" -resize 640x \) -gravity northwest -geometry +4+128 -composite \
-  -font "$F" -fill '#e0e0e0' -stroke black -strokewidth 2 -pointsize 46 -annotate +46+486 "$TAGLINE" $tmp/t2.png
+magick "$LOGO" -resize 660x $tmp/logo.png
+lh=$(magick identify -format '%h' $tmp/logo.png)
+magick $tmp/t1.png $tmp/logo.png -gravity northwest -geometry +20+158 -composite \
+  -font "$F" -fill '#e0e0e0' -stroke black -strokewidth 2 -pointsize 46 \
+  -annotate +46+$((158 + lh + 14)) "$TAGLINE" $tmp/t2.png
 # the change, yellow, smaller, one or two lines
 if [[ -n $h2 ]]; then y1=548 y2=626; else y1=566; fi
 magick $tmp/t2.png -font "$F" -pointsize 76 -fill '#ffd23f' -stroke black -strokewidth 3 \

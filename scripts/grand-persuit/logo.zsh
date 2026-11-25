@@ -29,10 +29,10 @@ rough $t/fill.png 2 $t/m_fill.png
 magick -size ${W}x${H} xc:'#F4EEDF' \( $t/grime.png +level 80%,100% \) -compose Multiply -composite $t/bone.png
 magick $t/m_fill.png \( $t/grain.png -threshold 82% -negate \) -compose Multiply -composite $t/m_fill2.png
 magick $t/bone.png $t/m_fill2.png -alpha off -compose CopyOpacity -composite $t/l_fill.png
-rough $t/grand_out.png 2 $t/m_gout.png;  paint '#0E0D10' $t/m_gout.png $t/l_gout.png
+rough $t/grand_out.png 2 $t/m_gout.png;  paint '#F4EEDF' $t/m_gout.png $t/l_gout.png
 rough $t/grand.png 2 $t/m_g.png
 magick $t/m_g.png \( $t/grain.png -threshold 90% -negate \) -compose Multiply -composite $t/m_g2.png
-paint '#C8141E' $t/m_g2.png $t/l_g.png
+paint '#E3141F' $t/m_g2.png $t/l_g.png
 mist  $t/grand.png 5 0.25 $t/m_gmist.png; paint '#C8141E' $t/m_gmist.png $t/l_gmist.png
 
 magick -size ${W}x${H} xc:'srgba(0,0,0,0)' -colorspace sRGB -type TrueColorAlpha \

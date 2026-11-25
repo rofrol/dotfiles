@@ -1,33 +1,35 @@
 #!/bin/zsh
-# Grand Persuit thumbnail, one style for every video (consult round 20261125-163432-c2d8):
-# a frame of the video, a dark scrim from the left, a red number tab, the game's
-# name and tagline as a constant strip, and the change as the largest text in
-# yellow; the bottom-right corner is left clear for YouTube's duration badge.
-# Usage: grand-persuit-thumb BACKGROUND.png NUMBER "HOOK LINE 1" ["HOOK LINE 2"] OUT.jpg
+# Grand Persuit thumbnail, one style for every video: a frame of the video, a
+# dark scrim from the left, a red number tab, GRAND PERSUIT as the largest text
+# with the tagline under it (the owner's choice, 2026-11-25, over consult round
+# 20261125-163432-c2d8's change-first hierarchy), and the change in yellow,
+# smaller; the bottom-right corner is left clear for YouTube's duration badge.
+# Usage: grand-persuit-thumb BACKGROUND.png NUMBER "CHANGE LINE 1" ["CHANGE LINE 2"] OUT.jpg
 set -euo pipefail
 bg=$1 num=$2 h1=$3
 if (( $# == 5 )); then h2=$4 out=$5; else h2= out=$4; fi
 F="/System/Library/Fonts/Supplemental/DIN Condensed Bold.ttf"
+TAGLINE='CRIME · ESCAPES · HEISTS'
 W=1280 H=720
 tmp=$(mktemp -d)
-# background: fill 1280x720, slightly darkened, scrim 80% black at the left to 0 at 62%
+# background: fill 1280x720, scrim 82% black at the left to 0 at 66%
 magick "$bg" -resize ${W}x${H}^ -gravity center -extent ${W}x${H} -modulate 92,110 $tmp/bg.png
-magick -size ${H}x$((W*62/100)) gradient:'rgba(0,0,0,0.82)-rgba(0,0,0,0)' -rotate -90 \
-  -background none -extent $((W*62/100))x${H} $tmp/scrim.png
+magick -size ${H}x$((W*66/100)) gradient:'rgba(0,0,0,0.82)-rgba(0,0,0,0)' -rotate -90 \
+  -background none -extent $((W*66/100))x${H} $tmp/scrim.png
 magick $tmp/bg.png $tmp/scrim.png -gravity west -composite $tmp/base.png
 # red number tab, top-left
-magick $tmp/base.png -fill '#c0392b' -draw "rectangle 0,40 $((60+${#num}*62+40)),170" \
-  -font "$F" -pointsize 140 -fill white -gravity northwest -annotate +48+52 "$num" $tmp/t1.png
-# constant strip: name and tagline
-magick $tmp/t1.png -font "$F" -pointsize 62 -fill white -stroke '#000000a0' -strokewidth 2 \
-  -gravity northwest -annotate +52+196 'GRAND PERSUIT' \
-  -stroke none -fill '#d8d8d8' -pointsize 40 -annotate +54+262 'CITY DRIVING GAME' $tmp/t2.png
-# the change: largest, yellow, one or two lines, above the bottom edge
-if [[ -n $h2 ]]; then y1=360 y2=500; else y1=440; fi
-magick $tmp/t2.png -font "$F" -pointsize 150 -fill '#ffd23f' -stroke black -strokewidth 5 \
-  -gravity northwest -annotate +48+$y1 "$h1" $tmp/t3.png
-[[ -n $h2 ]] && magick $tmp/t3.png -font "$F" -pointsize 150 -fill '#ffd23f' -stroke black -strokewidth 5 \
-  -gravity northwest -annotate +48+$y2 "$h2" $tmp/t3.png
+magick $tmp/base.png -fill '#c0392b' -draw "rectangle 0,36 $((60+${#num}*50+36)),140" \
+  -font "$F" -pointsize 112 -fill white -gravity northwest -annotate +44+44 "$num" $tmp/t1.png
+# the name, largest, and the tagline
+magick $tmp/t1.png -font "$F" -pointsize 168 -fill white -stroke black -strokewidth 5 \
+  -gravity northwest -annotate +40+170 'GRAND' -annotate +40+322 'PERSUIT' \
+  -stroke none -fill '#e0e0e0' -pointsize 46 -annotate +46+480 "$TAGLINE" $tmp/t2.png
+# the change, yellow, smaller, one or two lines
+if [[ -n $h2 ]]; then y1=548 y2=626; else y1=566; fi
+magick $tmp/t2.png -font "$F" -pointsize 76 -fill '#ffd23f' -stroke black -strokewidth 3 \
+  -gravity northwest -annotate +44+$y1 "$h1" $tmp/t3.png
+[[ -n $h2 ]] && magick $tmp/t3.png -font "$F" -pointsize 76 -fill '#ffd23f' -stroke black -strokewidth 3 \
+  -gravity northwest -annotate +44+$y2 "$h2" $tmp/t3.png
 magick $tmp/t3.png -quality 90 "$out"
 rm -rf $tmp
 ls -la "$out"

@@ -1,0 +1,35 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["obsws-python==1.7.0"]
+# ///
+"""obs-ctl: control a running local OBS through obs-websocket.
+
+  obs-ctl inputs       list the inputs and the current scene
+  obs-ctl mute NAME    mute an input (e.g. the microphone before a recording)
+  obs-ctl start|stop   start or stop recording; stop prints the saved file
+  obs-ctl status       whether it records, and for how long
+
+Needs OBS's WebSocket server enabled (Tools > WebSocket Server Settings).
+The port and password are read from OBS's own config and never printed."""
+import json, pathlib, sys
+import obsws_python as obs
+
+cfg = json.loads((pathlib.Path.home() / "Library/Application Support/obs-studio/plugin_config/obs-websocket/config.json").read_text())
+cl = obs.ReqClient(host="localhost", port=cfg["server_port"], password=cfg["server_password"])
+cmd = sys.argv[1]
+if cmd == "inputs":
+    for i in cl.get_input_list().inputs:
+        print(i["inputName"], i["inputKind"])
+    print("scene:", cl.get_current_program_scene().current_program_scene_name)
+elif cmd == "mute":
+    cl.set_input_mute(sys.argv[2], True)
+    print("muted", sys.argv[2])
+elif cmd == "start":
+    cl.start_record(); print("recording started")
+elif cmd == "stop":
+    print("saved:", cl.stop_record().output_path)
+elif cmd == "status":
+    s = cl.get_record_status(); print("active:", s.output_active, "duration ms:", s.output_duration)
+else:
+    sys.exit(f"unknown command {cmd}")

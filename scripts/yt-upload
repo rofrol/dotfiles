@@ -1,97 +1,248 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["playwright==1.49.1"]
+# dependencies = ["google-api-python-client==2.154.0", "google-auth-oauthlib==1.2.1"]
 # ///
-"""yt-upload: upload a video to a YouTube channel through YouTube Studio in a
-dedicated Chrome profile (Playwright, the installed Google Chrome; no size limit,
-no Data API, so no private-only lock of unaudited API projects). Consult round
-20261125-173658-c03e chose this over page-JS injection and third-party MCPs.
+"""yt-upload: upload a video to a YouTube channel through the YouTube Data API.
 
-  yt-upload login                 open the profile's Chrome on YouTube Studio; sign in
-                                  and pick the channel yourself, then close the window
-  yt-upload upload FILE --title T --description-file D [--visibility unlisted]
-                                  [--channel NAME]   upload, print the video's link
+Decided in grand-persuit's queue (zaykk6, round 20261125-181253-e3ca): the Data
+API, not automation of YouTube Studio, which YouTube's Terms of Service forbid
+("access the Service using any automated means"). OAuth client of Google Cloud
+project rofrol-grand-persuit-yt (consent screen In production, unverified,
+single user): ~/.config/yt-upload/client_secret.json, never printed.
 
-The profile lives in ~/.local/state/yt-upload/chrome-profile and is used by this
-script only. Passwords and 2FA are typed by the owner in `login`, never here.
-A ledger (~/.local/state/yt-upload/ledger.jsonl: file sha256 -> link) stops a
-second upload of the same file."""
-import argparse, hashlib, json, pathlib, sys
-from playwright.sync_api import sync_playwright
+  yt-upload login --expect-channel UC...
+                         open the browser for Google's consent; the owner signs
+                         in and picks the channel; the token is stored only if
+                         it reaches that channel
+  yt-upload whoami       print the channel(s) the token uploads to
+  yt-upload upload FILE --title T --description-file D --channel-id UC...
+                         [--thumbnail IMG] [--visibility unlisted] [--first-upload]
+                         upload, set the thumbnail, read the result back
 
+Safeguards (fable's, same round): the token's channel must be --channel-id, or
+nothing is uploaded; a ledger (~/.local/state/yt-upload/ledger.jsonl: file
+sha256 -> video id) and a title lookup in the channel's uploads stop a second
+upload of the same video; the visibility is read back after the upload. An
+expired or revoked token (invalid_grant) means `login` again; nothing retries."""
+import argparse, hashlib, json, os, pathlib, sys, tempfile
+
+from google.auth.exceptions import RefreshError
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from googleapiclient.http import MediaFileUpload
+
+SECRET = pathlib.Path.home() / ".config/yt-upload/client_secret.json"
 STATE = pathlib.Path.home() / ".local/state/yt-upload"
-PROFILE = STATE / "chrome-profile"
+TOKEN = STATE / "token.json"
 LEDGER = STATE / "ledger.jsonl"
-UI_MS = 120_000       # delay: external deadline: YouTube Studio (an external service) renders its dialogs; on expiry the upload fails loudly
-PROCESS_MS = 600_000  # delay: external deadline: YouTube (an external service) receives the file before its share dialog appears
+SCOPES = ["https://www.googleapis.com/auth/youtube.upload",
+          "https://www.googleapis.com/auth/youtube.readonly"]
 
-def ctx(p):
-    STATE.mkdir(parents=True, exist_ok=True)
-    return p.chromium.launch_persistent_context(str(PROFILE), channel="chrome", headless=False,
-                                                viewport={"width": 1400, "height": 900})
+
+def die(msg):
+    print(f"yt-upload: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def state_dir():
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(STATE, 0o700)
+
+
+def save_token(creds):
+    state_dir()
+    fd, tmp = tempfile.mkstemp(dir=STATE, prefix="token.", suffix=".tmp")
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(creds.to_json())
+    os.replace(tmp, TOKEN)
+
+
+def ledger():
+    """The last row by sha256; old Playwright rows carry `link` instead of `video_id`.
+    A row with `rejected` records a session YouTube refused before it opened."""
+    rows = {}
+    if LEDGER.exists():
+        for line in LEDGER.read_text().splitlines():
+            if line.strip():
+                e = json.loads(line)
+                rows[e["sha256"]] = e
+    return rows
+
+
+def record(row):
+    state_dir()
+    with LEDGER.open("a") as l:
+        l.write(json.dumps(row) + "\n")
+        l.flush()
+        os.fsync(l.fileno())  # the intent row must outlive a crash after YouTube commits
+    d = os.open(STATE, os.O_RDONLY)  # and so must a newly created ledger's name
+    try:
+        os.fsync(d)
+    finally:
+        os.close(d)
+
+
+def service():
+    if not TOKEN.exists():
+        die("no token: run `yt-upload login --expect-channel UC...` first")
+    creds = Credentials.from_authorized_user_file(str(TOKEN), SCOPES)
+    try:
+        creds.refresh(Request())  # a revoked token fails here, not mid-upload
+    except RefreshError as e:
+        hint = ("; run `yt-upload login --expect-channel UC...` again"
+                if "invalid_grant" in str(e) else "")
+        die(f"the token was refused: {e}{hint}")
+    save_token(creds)
+    return build("youtube", "v3", credentials=creds)
+
+
+def my_channels(yt):
+    r = yt.channels().list(part="id,snippet,contentDetails", mine=True).execute()
+    return r.get("items", [])
+
+
+def login(a):
+    if not SECRET.exists():
+        die(f"missing {SECRET}")
+    flow = InstalledAppFlow.from_client_secrets_file(str(SECRET), SCOPES)
+    creds = flow.run_local_server(port=0, prompt="consent", open_browser=True)
+    chans = my_channels(build("youtube", "v3", credentials=creds))
+    names = ", ".join(f'{c["id"]} ({c["snippet"]["title"]})' for c in chans) or "none"
+    if a.expect_channel not in [c["id"] for c in chans]:
+        die(f"this consent reaches {names}, not {a.expect_channel}; the stored token is "
+            "unchanged. Sign in as an account that owns or manages the channel at the "
+            "Brand Account level (YouTube Studio channel permissions do not reach the "
+            "Data API) and pick that channel in Google's chooser.")
+    save_token(creds)
+    print(f"token saved for {names}")
+
+
+def whoami(_a):
+    for c in my_channels(service()):
+        print(f'{c["id"]}  {c["snippet"]["title"]}')
+
 
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        for b in iter(lambda: f.read(1 << 20), b""): h.update(b)
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
     return h.hexdigest()
 
-def login():
-    with sync_playwright() as p:
-        c = ctx(p)
-        pg = c.pages[0] if c.pages else c.new_page()
-        pg.goto("https://studio.youtube.com")
-        print("Sign in and switch to the channel in the opened Chrome, then close its window.")
-        c.wait_for_event("close", timeout=0)  # event: the owner closes the window when done
 
 def upload(a):
-    f = pathlib.Path(a.file).resolve()
-    digest = sha256(f)
-    if LEDGER.exists():
-        for line in LEDGER.read_text().splitlines():
-            r = json.loads(line)
-            if r["sha256"] == digest:
-                sys.exit(f"already uploaded: {r['link']}")
-    desc = pathlib.Path(a.description_file).read_text()
-    with sync_playwright() as p:
-        c = ctx(p)
-        c.set_default_timeout(UI_MS)
-        pg = c.pages[0] if c.pages else c.new_page()
-        pg.goto("https://studio.youtube.com")
-        if "accounts.google.com" in pg.url:
-            sys.exit("not signed in: run `yt-upload login` first")
-        if a.channel:
-            name = pg.locator("#entity-name").first.inner_text().strip()
-            if name != a.channel:
-                sys.exit(f"Studio is on channel {name!r}, not {a.channel!r}: switch it with `yt-upload login`")
-        pg.locator("#upload-icon, ytcp-button#create-icon").first.click()
-        if pg.locator("#text-item-0").count():  # the Create menu: "Upload videos"
-            pg.locator("#text-item-0").click()
-        pg.locator("input[type=file]").set_input_files(str(f))
-        title = pg.locator("#title-textarea #textbox")
-        title.wait_for()
-        title.fill(a.title[:100])
-        pg.locator("#description-textarea #textbox").fill(desc[:5000])
-        pg.locator("tp-yt-paper-radio-button[name=VIDEO_MADE_FOR_KIDS_NOT_MFK]").click()
-        for _ in range(3):
-            pg.locator("#next-button").click()
-        pg.locator(f"tp-yt-paper-radio-button[name={a.visibility.upper()}]").click()
-        link = pg.locator(".video-url-fadeable a, a.style-scope.ytcp-video-info").first.get_attribute("href")
-        pg.locator("#done-button").click()
-        pg.locator("ytcp-uploads-still-processing-dialog, ytcp-video-share-dialog").first.wait_for(timeout=PROCESS_MS)
-        STATE.mkdir(parents=True, exist_ok=True)
-        with LEDGER.open("a") as l:
-            l.write(json.dumps({"sha256": digest, "file": str(f), "title": a.title, "link": link}) + "\n")
-        print(link)
-        c.close()
+    video = pathlib.Path(a.file)
+    if not video.is_file():
+        die(f"no such video file: {video}")
+    if (not a.title or a.title != a.title.strip() or len(a.title) > 100
+            or "<" in a.title or ">" in a.title):
+        die("the title must be 1 to 100 characters, without < or > or edge spaces")
+    if not pathlib.Path(a.description_file).is_file():
+        die(f"no such description file: {a.description_file}")
+    description = pathlib.Path(a.description_file).read_text()
+    if len(description.encode()) > 5000 or "<" in description or ">" in description:
+        die("the description must be at most 5000 bytes, without < or >")
+    thumb_type = None
+    if a.thumbnail:
+        thumb = pathlib.Path(a.thumbnail)
+        thumb_type = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                      ".png": "image/png"}.get(thumb.suffix.lower())
+        if not thumb.is_file() or not thumb_type or thumb.stat().st_size > 2 << 20:
+            die(f"the thumbnail must be an existing .jpg or .png of at most 2 MB: {thumb}")
+    digest = sha256(video)
+    e = ledger().get(digest)
+    if e and not e.get("rejected"):
+        die(f'already recorded: {e.get("video_id") or e.get("link") or e}; '
+            "check the channel before removing that ledger line")
+    yt = service()
+    chans = my_channels(yt)
+    if [c["id"] for c in chans] != [a.channel_id]:
+        found = ", ".join(f'{c["id"]} ({c["snippet"]["title"]})' for c in chans) or "none"
+        die(f"the token uploads to {found}, not only {a.channel_id}; nothing uploaded")
+    uploads = chans[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+    page = None
+    while True:
+        try:
+            r = yt.playlistItems().list(part="snippet", playlistId=uploads,
+                                        maxResults=50, pageToken=page).execute()
+        except HttpError as err:
+            # A channel with no videos yet may have no uploads playlist, but nothing
+            # the API returns proves the channel empty (statistics.videoCount counts
+            # public videos only), so only the owner's --first-upload accepts it.
+            if err.resp.status == 404 and page is None:
+                if a.first_upload:
+                    break
+                die("the channel's uploads playlist was not found, so duplicates cannot "
+                    "be checked; if the channel has no videos at all, pass --first-upload")
+            raise
+        for it in r.get("items", []):
+            if it["snippet"]["title"] == a.title:
+                die(f'a video titled {a.title!r} is already on the channel: '
+                    f'https://youtu.be/{it["snippet"]["resourceId"]["videoId"]}')
+        page = r.get("nextPageToken")
+        if not page:
+            break
+    body = {
+        "snippet": {"title": a.title,
+                    "description": description,
+                    "categoryId": "20"},
+        "status": {"privacyStatus": a.visibility, "selfDeclaredMadeForKids": False},
+    }
+    vtype = {".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
+             ".mkv": "video/x-matroska"}.get(video.suffix.lower(), "application/octet-stream")
+    req = yt.videos().insert(part="snippet,status", body=body, notifySubscribers=False,
+                             media_body=MediaFileUpload(str(video), mimetype=vtype,
+                                                        chunksize=8 << 20, resumable=True))
+    # The intent goes to the ledger before the first byte: a lost final response
+    # then blocks a blind second upload of the same file (fable, review round).
+    row = {"sha256": digest, "title": a.title, "file": str(video), "video_id": None}
+    record(row)
+    resp = None
+    while resp is None:
+        try:
+            status, resp = req.next_chunk()
+        except HttpError as err:
+            # Refused before a session opened (quota, invalid metadata): nothing can
+            # exist on YouTube, so the file may be tried again.
+            if req.resumable_uri is None and 400 <= err.resp.status < 500:
+                record({**row, "rejected": f"HTTP {err.resp.status}"})
+            raise
+        if status:
+            print(f"uploaded {int(status.progress() * 100)}%", file=sys.stderr)
+    vid = resp["id"]
+    record({"sha256": digest, "title": a.title, "file": str(video), "video_id": vid})
+    st = resp.get("status", {})
+    print(json.dumps({"url": f"https://youtu.be/{vid}",
+                      "privacyStatus": st.get("privacyStatus"),
+                      "uploadStatus": st.get("uploadStatus")}))
+    if st.get("privacyStatus") != a.visibility:
+        print(f'yt-upload: asked for {a.visibility}, YouTube set {st.get("privacyStatus")} '
+              "(an unaudited API project may be locked to private)", file=sys.stderr)
+    if a.thumbnail:
+        yt.thumbnails().set(videoId=vid, media_body=MediaFileUpload(a.thumbnail, mimetype=thumb_type)).execute()
+        print("thumbnail set", file=sys.stderr)
 
-ap = argparse.ArgumentParser()
-sub = ap.add_subparsers(dest="cmd", required=True)
-sub.add_parser("login")
-u = sub.add_parser("upload")
-u.add_argument("file"); u.add_argument("--title", required=True); u.add_argument("--description-file", required=True)
-u.add_argument("--visibility", default="unlisted", choices=["unlisted", "private", "public"])
-u.add_argument("--channel")
-a = ap.parse_args()
-login() if a.cmd == "login" else upload(a)
+
+p = argparse.ArgumentParser(prog="yt-upload")
+s = p.add_subparsers(dest="cmd", required=True)
+lg = s.add_parser("login")
+lg.add_argument("--expect-channel", required=True, help="channel id the token must reach")
+lg.set_defaults(fn=login)
+s.add_parser("whoami").set_defaults(fn=whoami)
+u = s.add_parser("upload")
+u.add_argument("file")
+u.add_argument("--title", required=True)
+u.add_argument("--description-file", required=True)
+u.add_argument("--channel-id", required=True)
+u.add_argument("--thumbnail")
+u.add_argument("--first-upload", action="store_true",
+               help="the channel has no videos: a missing uploads playlist is not an error")
+u.add_argument("--visibility", default="unlisted", choices=["private", "unlisted"])
+u.set_defaults(fn=upload)
+a = p.parse_args()
+a.fn(a)

@@ -2,11 +2,16 @@
 # Grand Takedown logo, original: a chase motif — a heavy italic TAKEDOWN with a
 # sunset-chrome fill, a thick black outline and a hard shadow, GRAND in a red
 # slanted tab above, and a police light bar (red | blue) with speed streaks under it.
-# Usage: logo.zsh OUT.png
+# Usage: logo.zsh [--no-streaks] OUT.png
+# GRAND's tab is as wide as TAKEDOWN, the same proportions everywhere the logo
+# appears (the owner, 2026-11-26: as on the channel picture); --no-streaks
+# leaves the speed streaks out, for a circle or a narrow strip (stack.zsh).
 # Fonts: the heavy faces are cut out of macOS's own collections into fonts/ (not
 # committed) by: uv run --script split-fonts.py fonts "/System/Library/Fonts/Avenir Next Condensed.ttc"
 set -euo pipefail
-D=${0:A:h}; out=$1
+D=${0:A:h}
+streaks=1; [[ ${1-} == --no-streaks ]] && { streaks=0; shift }
+out=$1
 F=$D/fonts/Avenir-Next-Condensed-Heavy-Italic.ttf
 W=2400 H=760
 X=300   # TAKEDOWN is wider than PERSUIT: everything drawn at fixed x shifts right by X
@@ -30,10 +35,11 @@ magick $t/grad.png $t/mask.png -alpha off -compose CopyOpacity -composite $t/fil
 magick -size ${W}x${H} xc:none -fill '#ffffffb0' -draw "rectangle 0,318 $W,332" $t/band.png
 magick $t/band.png $t/mask.png -compose DstIn -composite $t/band2.png
 
-# GRAND in a red slanted tab above TAKEDOWN
-magick -size ${W}x${H} xc:none -fill '#d62828' -stroke black -strokewidth 10 \
-  -draw "polygon $((600+X)),70 $((1240+X)),70 $((1200+X)),190 $((560+X)),190" \
-  -font $F -pointsize 120 -kerning 28 -fill white -stroke black -strokewidth 4 -gravity north -annotate +0+62 GRAND $t/grand.png
+# GRAND in a red slanted tab as wide as TAKEDOWN, set above it at the end
+magick -size 1400x330 xc:none -fill '#d62828' -stroke black -strokewidth 16 \
+  -draw "polygon 120,20 1380,20 1300,310 40,310" \
+  -font $F -pointsize 250 -kerning 40 -fill white -stroke black -strokewidth 8 \
+  -gravity center -annotate +0+0 GRAND -trim +repage $t/grand.png
 
 # light bar under TAKEDOWN: red | blue with glow, and speed streaks to the left
 magick -size ${W}x${H} xc:none \
@@ -42,9 +48,21 @@ magick -size ${W}x${H} xc:none \
 magick $t/bar.png \( +clone -blur 0x18 \) -compose Screen -composite \( $t/bar.png -blur 0x40 \) -compose Screen -composite $t/barglow.png
 magick -size ${W}x${H} xc:none -stroke '#ffffffcc' -strokewidth 8 \
   -draw "line 40,420 440,420" -draw "line 0,480 410,480" -draw "line 100,540 420,540" $t/streaks.png
+if (( streaks )); then
+  magick -size ${W}x${H} xc:'srgba(0,0,0,0)' -colorspace sRGB -type TrueColorAlpha $t/streaks.png -compose Over -composite $t/shadow.png -composite $t/outline.png -composite \
+    $t/fill.png -composite $t/band2.png -composite $t/barglow.png -composite \
+    -trim +repage -bordercolor none -border 30 -colorspace sRGB -define png:color-type=6 $t/body.png
+else
+  magick -size ${W}x${H} xc:'srgba(0,0,0,0)' -colorspace sRGB -type TrueColorAlpha $t/shadow.png -compose Over -composite $t/outline.png -composite \
+    $t/fill.png -composite $t/band2.png -composite $t/barglow.png -composite \
+    -trim +repage -bordercolor none -border 30 -colorspace sRGB -define png:color-type=6 $t/body.png
+fi
 
-magick -size ${W}x${H} xc:'srgba(0,0,0,0)' -colorspace sRGB -type TrueColorAlpha $t/streaks.png -compose Over -composite $t/shadow.png -composite $t/outline.png -composite \
-  $t/fill.png -composite $t/band2.png -composite $t/grand.png -composite $t/barglow.png -composite \
-  -trim +repage -bordercolor none -border 30 -colorspace sRGB -define png:color-type=6 "$out"
+# GRAND's tab over the body: its top 277 px above, overlapping TAKEDOWN's top
+magick $t/body.png -gravity north -background none -splice 0x277 \
+  \( $t/grand.png -resize 92% \) -gravity north -geometry -40+0 -composite -trim +repage $t/stacked.png
+# the full logo keeps the 30 px transparent margin it always had; the streakless
+# one stays trimmed, as avatar.zsh and banner.zsh place it themselves
+if (( streaks )); then magick $t/stacked.png -bordercolor none -border 30 "$out"; else cp $t/stacked.png "$out"; fi
 rm -rf $t
 ls -la "$out"

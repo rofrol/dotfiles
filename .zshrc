@@ -268,6 +268,8 @@ alias cdi='__zoxide_zi'
 
 alias e='emacs -nw'
 
+alias tmuxpi='tmux new -As "pi-${PWD:t}" -c "$PWD" pi'
+alias gdu-go='gdu-go -x --exclusive-size'
 
 
 # automatic dotfiles repo via the git shim (no exported GIT_DIR)

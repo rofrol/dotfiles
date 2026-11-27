@@ -1,0 +1,5 @@
+#!/bin/sh
+# Run Claude Code on the second subscription: its own config directory
+# (login, settings, history) in ~/.claude-2. Every argument goes to claude.
+# Usage: claude2 [claude arguments]
+exec env CLAUDE_CONFIG_DIR="$HOME/.claude-2" claude "$@"

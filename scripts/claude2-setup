@@ -55,4 +55,21 @@ for name in settings.json settings.local.json CLAUDE.md rules hooks skills keybi
 	fi
 done
 
+# MCP servers at user scope live in each directory's .claude.json, which holds
+# the account too and so is not linked: fff (the search tool) is registered in
+# the second one where the first has it. `mcp get` exits 0 for a registered
+# server, whether or not it connects from here.
+if ! command -v claude >/dev/null 2>&1; then
+	echo "skipped  mcp fff: claude is not in PATH"
+elif ! env -u CLAUDE_CONFIG_DIR claude mcp get fff >/dev/null 2>&1; then
+	echo "skipped  mcp fff: the first account has no fff server"
+elif CLAUDE_CONFIG_DIR=$second claude mcp get fff >/dev/null 2>&1; then
+	echo "ok       mcp fff"
+elif CLAUDE_CONFIG_DIR=$second claude mcp add -s user fff -- fff-mcp >/dev/null; then
+	echo "added    mcp fff"
+else
+	echo "FAILED   mcp fff: claude mcp add did not succeed" >&2
+	status=1
+fi
+
 exit "$status"

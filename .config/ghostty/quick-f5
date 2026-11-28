@@ -1,0 +1,13 @@
+# Overrides for an extra Ghostty instance that owns one more quick terminal
+# (one instance has only one). Load it after the main config:
+#   open -n -a Ghostty --args --config-default-files=false \
+#     --config-file="$HOME/.config/ghostty/config" \
+#     --config-file="$HOME/.config/ghostty/quick-KEY"
+
+keybind = f3=unbind
+keybind = global:f5=toggle_quick_terminal
+
+initial-window = false
+quit-after-last-window-closed = false
+window-save-state = never
+auto-update = off

@@ -165,6 +165,8 @@ __pycache__/
 /.config/ghostty/*
 !/.config/ghostty/config
 !/.config/ghostty/fonts/
+!/.config/ghostty/quick-f4
+!/.config/ghostty/quick-f5
 
 !/.config/helix/
 /.config/helix/*

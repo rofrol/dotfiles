@@ -23,15 +23,29 @@ uses the Codex CLI's own login ($CODEX_HOME, else ~/.codex).
 gemini: the quota of the Google account agy is logged in to, asked with
 `agy -p /quota`. Its "3p" windows are the Claude and GPT models agy offers.
 
+d1..d7: the days of a weekly window, counted from its start (7 days before its
+reset). A cell is what that day used, in percent of a day's budget (1/7 of the
+week, so 100% is an even pace). The providers report only the week's total, so
+each run keeps its last reading of the day in
+~/.local/state/ai-usage/history.json and a day is the difference between two of
+them: use after a day's last reading counts to the next day read. "*" marks a
+cell that also holds earlier days nothing was read on; "·" is a day not read or
+still to come. The days are 24 h from the reset's time of day, so they differ
+between rows, and today's is not over. A total in whole percents moves a cell by
+7. A negative cell means the provider lowered the total. Only the current week is
+kept. A weekly row with no reset time has no cells.
+
 The sources are the ones AgentDeck's ad-usage reads.
 """
 
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -52,6 +66,8 @@ CODEX_REQUESTS = (
     {"id": 3, "method": "account/read", "params": {}},
 )
 CLI_DEADLINE = 20  # delay: real external deadline (the provider's API behind its CLI)
+HISTORY = Path.home() / ".local/state/ai-usage/history.json"
+DAY = 24 * 60 * 60
 GEMINI_WINDOWS = {"weekly": "week", "daily": "day", "five_hour": "5h"}
 HOME = Path.home()
 DEFAULT_DIR = HOME / ".claude"
@@ -101,7 +117,7 @@ def email(config_dir):
     # The default directory keeps its state beside it, in ~/.claude.json.
     state = HOME / ".claude.json" if config_dir == DEFAULT_DIR else config_dir / ".claude.json"
     try:
-        return json.loads(state.read_text())["oauthAccount"]["emailAddress"]
+        return json.loads(state.read_text())["oauthAccount"]["emailAddress"] or ""
     except (OSError, ValueError, KeyError, TypeError):
         return ""
 
@@ -368,6 +384,67 @@ def gemini_report():
     return account
 
 
+def day_cells(seen, today):
+    """The 7 cells of a window from {day index: last used percent of that day}."""
+    cells = []
+    last_day, last_used = -1, 0.0  # a window starts unused
+    for day in range(7):
+        used = seen.get(str(day))
+        if used is None or day > today:
+            cells.append(None)
+            continue
+        cells.append({"percent_of_day": (used - last_used) * 7, "includes_earlier": day - last_day > 1})
+        last_day, last_used = day, used
+    return cells
+
+
+def record_days(found, now):
+    """Saves this reading of every weekly window and gives each its "days"."""
+    HISTORY.parent.mkdir(parents=True, exist_ok=True)
+    # Two ai-usage processes (a -n one and another) must not lose each other's readings.
+    with open(HISTORY.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            history = json.loads(HISTORY.read_text())
+        except FileNotFoundError:
+            history = {}
+        for account in found:
+            for w in account["windows"]:
+                if not w["label"].endswith("week") or w["resets_at"] is None:
+                    continue
+                if w["resets_at"] <= now:  # an answer about a week that is already over
+                    continue
+                key = "/".join((account["name"], account["email"], w["label"]))
+                entry = history.get(key)
+                # The same week may report its reset a little differently each time.
+                if not entry or abs(entry["resets_at"] - w["resets_at"]) > DAY / 2:
+                    entry = history[key] = {"resets_at": w["resets_at"], "days": {}}
+                # The saved reset, so a jittering one cannot move a reading to another day.
+                today = int((now - (entry["resets_at"] - 7 * DAY)) // DAY)
+                if not 0 <= today < 7:
+                    continue
+                entry["days"][str(today)] = w["used_percent"]
+                w["days"] = day_cells(entry["days"], today)
+        # Renamed into place: a reader never sees half a file.
+        new = HISTORY.with_suffix(".new")
+        with open(new, "w") as out:
+            out.write(json.dumps(history, indent=1))
+            out.flush()
+            os.fsync(out.fileno())
+        new.replace(HISTORY)
+
+
+def day_columns(days):
+    texts = []
+    for cell in days or [None] * 7:
+        if cell is None:
+            texts.append("· ")
+        else:
+            percent = round(cell["percent_of_day"])  # an int, so never "-0"
+            texts.append(f"{percent}%" + ("*" if cell["includes_earlier"] else " "))
+    return "".join(f"{text:>6}" for text in texts) if days else " " * 42
+
+
 def until(resets_at):
     if resets_at is None:
         return ""
@@ -393,7 +470,8 @@ def render(found, as_json):
         return json.dumps(found, indent=2)
     name_width = max([len("account"), *(len(a["name"]) for a in found)])
     label_width = max([len("balance"), *(len(w["label"]) for a in found for w in a["windows"])])
-    header = f"{'account':<{name_width}}  {'window':<{label_width}}  {'used':<27}  {'resets in':>9}  {'at':<15}  login"
+    day_heads = "".join(f"   d{day} " for day in range(1, 8))
+    header = f"{'account':<{name_width}}  {'window':<{label_width}}  {'used':<27}  {'resets in':>9}  {'at':<15}  {day_heads}  login"
     logins = [len(a[key]) for a in found for key in ("plan", "email")]
     rule = "─" * (len(header) + max(0, max(logins) - len("login")))
     lines = [header]
@@ -405,7 +483,7 @@ def render(found, as_json):
             rows.append(("", "no limits reported"))
         for w in account["windows"]:
             percent = w["used_percent"]
-            rows.append((w["label"], f"{bar(percent)} {percent:5.1f}%  {until(w['resets_at']):<26}"))
+            rows.append((w["label"], f"{bar(percent)} {percent:5.1f}%  {until(w['resets_at']):<26}  {day_columns(w.get('days'))}"))
         for money in account["balances"]:
             rows.append(("balance", f"{money['amount']:.2f} {money['currency']}"))
         lines.append(rule)
@@ -414,8 +492,10 @@ def render(found, as_json):
         if details:
             rows += [("", "")] * (len(details) - len(rows))
             for i, text in enumerate(details):
-                # Padded to the columns before it: used (27), resets in and at (26).
-                rows[i] = (rows[i][0], f"{rows[i][1] or ' ' * 55:<55}  {text}")
+                # Padded to the columns before it: used (27), resets in and at (26), the days (42).
+                # A coloured bar's escape codes take no room on the screen.
+                shown = re.sub(r"\033\[[0-9;]*m", "", rows[i][1])
+                rows[i] = (rows[i][0], rows[i][1] + " " * max(0, 99 - len(shown)) + f"  {text}")
         for i, (label, rest) in enumerate(rows):
             name = account["name"] if i == 0 else ""
             lines.append(f"{name:<{name_width}}  {label:<{label_width}}  {rest}".rstrip())
@@ -425,7 +505,15 @@ def render(found, as_json):
 def collect():
     found = [claude_report(name, path) for name, path in claude_dirs()]
     found += [codex_report(), gemini_report()]
-    return [a for a in found if a]
+    found = [a for a in found if a]
+    try:
+        record_days(found, time.time())
+    except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
+        # An unreadable history is left as it is, for the user to look at.
+        history = new_account("history")
+        history["error"] = f"{HISTORY}: {type(e).__name__}: {e}"
+        found.append(history)
+    return found
 
 
 def seconds(text):

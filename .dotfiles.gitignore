@@ -193,6 +193,7 @@ __pycache__/
 !/Library/Services/
 !/Library/LaunchAgents/
 /Library/LaunchAgents/*
+!/Library/LaunchAgents/dev.frolow.ai-usage.plist
 
 !/.config/agents/
 /.config/agents/*

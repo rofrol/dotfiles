@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Collects the usage limits for ~/scripts/ai-usage. -->
+	<key>Label</key><string>dev.frolow.ai-usage</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/uv</string>
+		<string>run</string>
+		<string>--script</string>
+		<string>/Users/romanfrolow/scripts/ai-usage</string>
+		<string>--record</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<!-- codex and agy are native binaries here. -->
+		<key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>RunAtLoad</key><true/>
+	<!-- delay: external polling (the providers' usage APIs, which send no notifications) -->
+	<key>StartInterval</key><integer>600</integer>
+	<key>StandardOutPath</key><string>/Users/romanfrolow/Library/Logs/ai-usage.log</string>
+	<key>StandardErrorPath</key><string>/Users/romanfrolow/Library/Logs/ai-usage.log</string>
+</dict>
+</plist>

@@ -5,10 +5,18 @@
 # ///
 """Print the usage limits of the Claude, OpenAI and Gemini accounts set up on this Mac.
 
-Usage: ai-usage [--json] [-n SECONDS]
+Usage: ai-usage [--json] [-n SECONDS] [--live]
+       ai-usage --record
 
-With -n the data is fetched again every SECONDS until Ctrl+C. When an API
-answers with a longer Retry-After, the next refresh waits that long instead.
+--record asks the providers, saves the answers and prints only an account's
+error when it changes or ends. The launchd agent dev.frolow.ai-usage runs it every 10
+minutes (~/Library/LaunchAgents/dev.frolow.ai-usage.plist, its log in
+~/Library/Logs/ai-usage.log). Otherwise ai-usage only shows what is saved, with
+the age of each account's reading; --live asks the providers first. With -n the
+table is shown again every SECONDS until Ctrl+C (with --live, fetched again
+too). An account whose API answered with Retry-After is not asked before then.
+An account once saved stays in the table, with an error when it cannot be read.
+Everything is saved in ~/.local/state/ai-usage/store.json.
 
 claude: an account is a Claude Code config directory: ~/.claude (claude1) and
 each ~/.claude-<suffix> (claude2, ...). The OAuth token is read from the
@@ -26,14 +34,14 @@ gemini: the quota of the Google account agy is logged in to, asked with
 d1..d7: the days of a weekly window, counted from its start (7 days before its
 reset). A cell is what that day used, in percent of a day's budget (1/7 of the
 week, so 100% is an even pace). The providers report only the week's total, so
-each run keeps its last reading of the day in
-~/.local/state/ai-usage/history.json and a day is the difference between two of
-them: use after a day's last reading counts to the next day read. "*" marks a
-cell that also holds earlier days nothing was read on; "·" is a day not read or
-still to come. The days are 24 h from the reset's time of day, so they differ
-between rows, and today's is not over. A total in whole percents moves a cell by
-7. A negative cell means the provider lowered the total. Only the current week is
-kept. A weekly row with no reset time has no cells.
+the store keeps, for 3 weeks, the runs of equal readings, and a day is the
+difference between the last totals known of two days: use after a day's last
+reading counts to the next day read. "*" marks a cell that also holds earlier
+days nothing was read on; "·" is a day with nothing known, or still to come. The days are 24
+h from the reset's time of day, so they differ between rows, and today's is not
+over. A total in whole percents moves a cell by 7. A negative cell means the
+provider lowered the total. A weekly row with no reset time has no cells, and
+nothing is kept for a claude account whose email cannot be read.
 
 The sources are the ones AgentDeck's ad-usage reads.
 """
@@ -55,7 +63,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -66,8 +75,10 @@ CODEX_REQUESTS = (
     {"id": 3, "method": "account/read", "params": {}},
 )
 CLI_DEADLINE = 20  # delay: real external deadline (the provider's API behind its CLI)
-HISTORY = Path.home() / ".local/state/ai-usage/history.json"
+STATE = Path.home() / ".local/state/ai-usage"
 DAY = 24 * 60 * 60
+KEEP = 21 * DAY
+SERVICE_INTERVAL = 600  # delay: external polling (provider usage APIs), the StartInterval of the launchd agent
 GEMINI_WINDOWS = {"weekly": "week", "daily": "day", "five_hour": "5h"}
 HOME = Path.home()
 DEFAULT_DIR = HOME / ".claude"
@@ -95,17 +106,20 @@ def login(config_dir):
     if config_dir != DEFAULT_DIR:
         service += "-" + hashlib.sha256(str(config_dir).encode()).hexdigest()[:8]
     keychain = subprocess.run(
-        ["security", "find-generic-password", "-s", service, "-w"],
+        ["/usr/bin/security", "find-generic-password", "-s", service, "-w"],
         capture_output=True,
         text=True,
+        timeout=CLI_DEADLINE,  # delay: real external deadline (the keychain, which may wait on a dialog)
     )
     if keychain.returncode == 0:
         raw = keychain.stdout
-    else:
+    elif keychain.returncode == 44:  # errSecItemNotFound: the only answer that means "not here"
         try:
             raw = (config_dir / ".credentials.json").read_text()
         except FileNotFoundError:
             return None
+    else:
+        raise OSError(f"keychain: security exited with {keychain.returncode}")
     try:
         oauth = json.loads(raw)["claudeAiOauth"]
         return oauth if oauth.get("accessToken") else None
@@ -187,6 +201,17 @@ def new_account(name, plan="", email="", config_dir=""):
     }
 
 
+def retry_at(header, now):
+    """The time a Retry-After header (seconds or an HTTP date) names, or None."""
+    try:
+        if header.isdigit():
+            return now + int(header)  # delay: rate limit (the provider's Retry-After)
+        when = parsedate_to_datetime(header)
+        return (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).timestamp()
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def request_error(account, error, hint=""):
     """Records a failed HTTP request, with its Retry-After, in the account."""
     if not isinstance(error, urllib.error.HTTPError):
@@ -195,19 +220,19 @@ def request_error(account, error, hint=""):
     account["error"] = f"HTTP {error.code} {error.reason}"
     if hint and error.code in (401, 403):
         account["error"] += f"; {hint}"
-    header = (error.headers.get("Retry-After") or "").strip()
-    if header:
-        account["retry_after"] = header
-        shown = header
-        if header.isdigit():
-            # Display only: nothing waits on it.
-            at = datetime.fromtimestamp(time.time() + int(header))  # delay: rate limit (the provider's Retry-After)
-            shown = f"{header}s {at:%Y-%m-%d %H:%M:%S}"
-        account["error"] += f", Retry-After: {shown}"
+    not_before = retry_at((error.headers.get("Retry-After") or "").strip(), time.time())
+    # No window is longer than a week, so a longer wait is a broken header.
+    if not_before is not None and not_before - time.time() <= 7 * DAY:
+        account["not_before"] = not_before
 
 
 def claude_report(name, config_dir):
-    oauth = login(config_dir)
+    try:
+        oauth = login(config_dir)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        account = new_account(name, email=email(config_dir), config_dir=str(config_dir))
+        account["error"] = f"{type(e).__name__}: {e}"
+        return account
     if oauth is None:
         return None
     account = new_account(name, oauth.get("subscriptionType") or "", email(config_dir), str(config_dir))
@@ -384,12 +409,69 @@ def gemini_report():
     return account
 
 
-def day_cells(seen, today):
-    """The 7 cells of a window from {day index: last used percent of that day}."""
+def week_of(weeks, resets_at):
+    """The week this reset belongs to: the same week may report it a little differently each time."""
+    near = [w for w in weeks if abs(w["resets_at"] - resets_at) <= DAY / 2]
+    return min(near, key=lambda w: abs(w["resets_at"] - resets_at), default=None)
+
+
+def add_observation(history, key, used, resets_at, at):
+    """Adds one reading of a weekly window to the history; adding it again changes nothing."""
+    if resets_at <= at:  # an answer about a week that is already over
+        return
+    weeks = history.setdefault(key, [])
+    week = week_of(weeks, resets_at)  # its first reset stays
+    if week is None:
+        week = {"resets_at": resets_at, "runs": []}
+        weeks.append(week)
+        weeks.sort(key=lambda w: w["resets_at"])
+    # Inside a run of the same value there is nothing new to know.
+    if any(r["used"] == used and r["first_observed"] <= at <= r["last_observed"] for r in week["runs"]):
+        return
+    points = {}
+    for run in week["runs"]:
+        points[run["first_observed"]] = points[run["last_observed"]] = run["used"]
+    points.setdefault(at, used)
+    runs = []
+    for moment, value in sorted(points.items()):
+        if runs and runs[-1]["used"] == value:
+            runs[-1]["last_observed"] = moment
+        else:
+            runs.append({"used": value, "first_observed": moment, "last_observed": moment})
+    week["runs"] = runs
+
+
+def prune(history, now):
+    for key in list(history):
+        for week in history[key]:
+            week["runs"] = [r for r in week["runs"] if r["last_observed"] > now - KEEP]
+        history[key] = [w for w in history[key] if w["runs"]]
+        if not history[key]:
+            del history[key]
+
+
+def history_key(account, label):
+    """The history of a window, or None when it must not be kept."""
+    if not label.endswith("week"):
+        return None
+    # Without its email a claude account's readings could be another login's.
+    if not account["email"] and account["name"] not in ("codex", "gemini"):
+        return None
+    return "/".join((account["name"], account["email"], label))
+
+
+def day_cells(week, now):
+    """The 7 cells of a week from its runs."""
+    start = week["resets_at"] - 7 * DAY
+    today = int((now - start) // DAY)
     cells = []
     last_day, last_used = -1, 0.0  # a window starts unused
     for day in range(7):
-        used = seen.get(str(day))
+        begin, end = start + day * DAY, start + (day + 1) * DAY
+        used = None
+        for run in week["runs"]:  # in time order, so the last one that reaches into the day wins
+            if run["first_observed"] < end and run["last_observed"] >= begin:
+                used = run["used"]
         if used is None or day > today:
             cells.append(None)
             continue
@@ -398,40 +480,103 @@ def day_cells(seen, today):
     return cells
 
 
-def record_days(found, now):
-    """Saves this reading of every weekly window and gives each its "days"."""
-    HISTORY.parent.mkdir(parents=True, exist_ok=True)
-    # Two ai-usage processes (a -n one and another) must not lose each other's readings.
-    with open(HISTORY.with_suffix(".lock"), "w") as lock:
+def load_store():
+    """The saved state; an empty one when nothing was saved yet."""
+    path = STATE / "store.json"
+    try:
+        store = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {"version": 1, "collected_at": None, "accounts": {}, "history": {}}
+    if store.get("version") != 1:
+        raise ValueError(f"{path}: unknown version {store.get('version')!r}")
+    return store
+
+
+@contextlib.contextmanager
+def changing_store():
+    """The store, saved on leaving; one writer at a time."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "store.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            history = json.loads(HISTORY.read_text())
-        except FileNotFoundError:
-            history = {}
-        for account in found:
-            for w in account["windows"]:
-                if not w["label"].endswith("week") or w["resets_at"] is None:
-                    continue
-                if w["resets_at"] <= now:  # an answer about a week that is already over
-                    continue
-                key = "/".join((account["name"], account["email"], w["label"]))
-                entry = history.get(key)
-                # The same week may report its reset a little differently each time.
-                if not entry or abs(entry["resets_at"] - w["resets_at"]) > DAY / 2:
-                    entry = history[key] = {"resets_at": w["resets_at"], "days": {}}
-                # The saved reset, so a jittering one cannot move a reading to another day.
-                today = int((now - (entry["resets_at"] - 7 * DAY)) // DAY)
-                if not 0 <= today < 7:
-                    continue
-                entry["days"][str(today)] = w["used_percent"]
-                w["days"] = day_cells(entry["days"], today)
+        store = load_store()
+        yield store
         # Renamed into place: a reader never sees half a file.
-        new = HISTORY.with_suffix(".new")
+        new = STATE / "store.json.new"
         with open(new, "w") as out:
-            out.write(json.dumps(history, indent=1))
+            out.write(json.dumps(store, indent=1))
             out.flush()
             os.fsync(out.fileno())
-        new.replace(HISTORY)
+        new.replace(STATE / "store.json")
+
+
+def merge(store, report, now):
+    """Puts one account's report in the store; returns its new error, "ok" at an error's end, else ""."""
+    name = report["name"]
+    old = store["accounts"].get(name)
+    entry = {**report, "attempted_at": now, "read_at": None, "not_before": report.get("not_before")}
+    if not report["error"]:
+        entry["read_at"] = now
+        for w in report["windows"]:
+            key = history_key(report, w["label"])
+            if key and w["resets_at"] is not None:
+                add_observation(store["history"], key, w["used_percent"], w["resets_at"], now)
+    elif old and (not report["email"] or report["email"] == old["email"]):
+        # The last good values stay beside the error, unless the login is another one now.
+        for field in ("windows", "balances", "read_at", "email", "plan", "config_dir"):
+            entry[field] = entry[field] or old[field]
+    store["accounts"][name] = entry
+    if report["error"] == (old["error"] if old else ""):
+        return ""
+    return report["error"] or "ok"
+
+
+def collect(log=lambda name, change: None):
+    """Asks the providers and saves each answer as it comes, logging each changed error.
+
+    Returns False when another ai-usage is collecting.
+    """
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "collect.lock", "w") as lock:
+        # Held while asking, so two runs never ask the providers at once.
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        known = load_store()["accounts"]
+        sources = {name: (lambda n=name, p=path: claude_report(n, p)) for name, path in claude_dirs()}
+        sources.update(codex=codex_report, gemini=gemini_report)
+        for name in [*sources, *(n for n in known if n not in sources)]:
+            if (known.get(name, {}).get("not_before") or 0) > time.time():
+                continue
+            report = sources[name]() if name in sources else None
+            if report is None:
+                if name not in known:
+                    continue
+                report = new_account(name)
+                report["error"] = "not found: no login, no config directory or no command on PATH"
+            now = time.time()  # of this answer
+            with changing_store() as store:
+                change = merge(store, report, now)
+            if change:
+                log(name, change)
+        with changing_store() as store:
+            store["collected_at"] = time.time()
+            prune(store["history"], store["collected_at"])
+        return True
+
+
+def accounts(store, now):
+    """The saved accounts, claude's first, each weekly window with its "days"."""
+    found = sorted(store["accounts"].values(), key=lambda a: ({"codex": 1, "gemini": 2}.get(a["name"], 0), a["name"]))
+    for account in found:
+        for w in account["windows"]:
+            key = history_key(account, w["label"])
+            if not key or w["resets_at"] is None:
+                continue
+            week = week_of(store["history"].get(key, []), w["resets_at"])
+            if week:
+                w["days"] = day_cells(week, now)
+    return found
 
 
 def day_columns(days):
@@ -448,6 +593,8 @@ def day_columns(days):
 def until(resets_at):
     if resets_at is None:
         return ""
+    if resets_at <= time.time():
+        return f"{'passed':>9}  {datetime.fromtimestamp(resets_at).astimezone():%a %d.%m %H:%M}"
     minutes = max(0, int(resets_at - time.time()) // 60)
     days, minutes = divmod(minutes, 24 * 60)
     hours, minutes = divmod(minutes, 60)
@@ -465,6 +612,13 @@ def bar(percent, width=20):
     return f"\033[{color}m{text}\033[0m"
 
 
+def age(at):
+    minutes = max(0, int(time.time() - at)) // 60
+    if minutes < 120:
+        return f"{minutes} min ago"
+    return f"{minutes // 60} h ago" if minutes < 48 * 60 else f"{minutes // (24 * 60)} d ago"
+
+
 def render(found, as_json):
     if as_json:
         return json.dumps(found, indent=2)
@@ -478,7 +632,10 @@ def render(found, as_json):
     for account in found:
         rows = []  # (window, the rest of the row)
         if account["error"]:
-            rows.append(("error", account["error"]))
+            error = account["error"]
+            if (account.get("not_before") or 0) > time.time():
+                error += f"; not asked before {datetime.fromtimestamp(account['not_before']):%a %d.%m %H:%M:%S}"
+            rows.append(("error", error))
         elif not (account["windows"] or account["balances"]):
             rows.append(("", "no limits reported"))
         for w in account["windows"]:
@@ -487,8 +644,9 @@ def render(found, as_json):
         for money in account["balances"]:
             rows.append(("balance", f"{money['amount']:.2f} {money['currency']}"))
         lines.append(rule)
-        # The plan and the email go down the last column, beside the account's rows.
-        details = [text for text in (account["plan"], account["email"]) if text]
+        # The plan, the email and the reading's age go down the last column, beside the account's rows.
+        read = f"read {age(account['read_at'])}" if account.get("read_at") else "never read"
+        details = [text for text in (account["plan"], account["email"], read) if text]
         if details:
             rows += [("", "")] * (len(details) - len(rows))
             for i, text in enumerate(details):
@@ -502,20 +660,6 @@ def render(found, as_json):
     return "\n".join(lines)
 
 
-def collect():
-    found = [claude_report(name, path) for name, path in claude_dirs()]
-    found += [codex_report(), gemini_report()]
-    found = [a for a in found if a]
-    try:
-        record_days(found, time.time())
-    except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
-        # An unreadable history is left as it is, for the user to look at.
-        history = new_account("history")
-        history["error"] = f"{HISTORY}: {type(e).__name__}: {e}"
-        found.append(history)
-    return found
-
-
 def seconds(text):
     value = int(text)
     if value < 1:
@@ -523,28 +667,57 @@ def seconds(text):
     return value
 
 
-def watch(interval, as_json):
+def record():
+    """One collection for launchd: silent unless an account's error changed or ended."""
+    def log(name, change):
+        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {name}: {change}", file=sys.stderr, flush=True)
+
+    collect(log)
+    return 0
+
+
+def show(as_json):
+    """Prints the saved accounts and returns the exit status."""
+    store = load_store()
+    found = accounts(store, time.time())
+    if not found:
+        print("ai-usage: nothing saved yet; the service or `ai-usage --live` collects", file=sys.stderr)
+        return 1
+    print(render(found, as_json))
+    if not as_json:
+        at = store["collected_at"]
+        if at is None:
+            print("\nno collection has finished yet")
+        else:
+            late = time.time() - at > 2 * SERVICE_INTERVAL
+            hint = "; is the service running? launchctl print gui/$(id -u)/dev.frolow.ai-usage" if late else ""
+            print(f"\ncollected {datetime.fromtimestamp(at):%H:%M:%S} ({age(at)}){hint}")
+    return 1 if any(a["error"] for a in found) else 0
+
+
+def live():
+    if not collect():
+        print("ai-usage: another ai-usage is collecting; showing what is saved", file=sys.stderr)
+
+
+def watch(interval, as_json, fetching):
     while True:
         # Fetch first, so the old screen stays up while the requests run.
-        found = collect()
-        retry = [int(a["retry_after"]) for a in found if a.get("retry_after", "").isdigit()]
-        pause = max([interval, *retry])
-        updated = time.time()
-        due = updated + pause  # delay: external polling (the providers' usage APIs) at the user's -n, or a Retry-After
+        if fetching:
+            live()
+        due = time.time() + interval  # delay: external polling (provider usage APIs) at the -n of the user
         while True:
-            now = time.time()
             if sys.stdout.isatty():
                 print("\033[H\033[2J\033[3J", end="")
-            print(render(found, as_json) if found else "ai-usage: no account found")
+            show(as_json)
             if not as_json:
-                ago = int(now - updated) // 60
-                times = f"{datetime.fromtimestamp(updated):%H:%M:%S} ({ago} min ago), next {datetime.fromtimestamp(due):%H:%M:%S}"
-                print(f"\nupdated {times}  (Ctrl+C to quit)")
+                print(f"next {datetime.fromtimestamp(due):%H:%M:%S}  (Ctrl+C to quit)")
             sys.stdout.flush()
-            # A terminal is redrawn every minute, so the ages and countdowns stay true; nothing is fetched.
-            step = 60 - (now - updated) % 60 if sys.stdout.isatty() else due - now
+            # A terminal is redrawn every minute, so the ages and countdowns stay true.
+            now = time.time()
+            step = 60 - now % 60 if sys.stdout.isatty() else due - now
             time.sleep(max(0, min(step, due - now)))  # interval: wall clock (read-only observer)
-            if time.time() >= due:  # delay: external polling (the providers' usage APIs), the next fetch
+            if time.time() >= due:  # delay: external polling (provider usage APIs), the next round
                 break
 
 
@@ -553,19 +726,28 @@ def main():
         prog="ai-usage", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--json", action="store_true", help="print JSON")
-    parser.add_argument("-n", type=seconds, metavar="SECONDS", help="refresh every SECONDS")
+    parser.add_argument("-n", type=seconds, metavar="SECONDS", help="show again every SECONDS")
+    parser.add_argument("--live", action="store_true", help="ask the providers before showing")
+    parser.add_argument("--record", action="store_true", help="ask the providers and save, printing changed errors")
     args = parser.parse_args()
-    if args.n:
-        try:
-            watch(args.n, args.json)
-        except KeyboardInterrupt:
-            return 0
-    found = collect()
-    if not found:
-        print("ai-usage: no account found", file=sys.stderr)
+    if args.record and (args.json or args.n or args.live):
+        parser.error("--record takes no other option")
+    # SIGTERM (launchd's stop) must leave through the stack, which ends the children's process groups.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        if args.record:
+            return record()
+        if args.n:
+            watch(args.n, args.json, args.live)
+        if args.live:
+            live()
+        return show(args.json)
+    except KeyboardInterrupt:
+        return 0
+    except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
+        # An unreadable store is left as it is, for the user to look at.
+        print(f"ai-usage: {STATE}: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
-    print(render(found, args.json))
-    return 1 if any(a["error"] for a in found) else 0
 
 
 if __name__ == "__main__":

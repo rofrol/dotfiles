@@ -20,10 +20,6 @@ usage endpoint is the one Claude Code's /usage reads; it is undocumented.
 codex: the ChatGPT subscription's limits, asked of `codex app-server`, which
 uses the Codex CLI's own login ($CODEX_HOME, else ~/.codex).
 
-openai api: this month's API spend (UTC), read with the admin key in
-~/.config/agentdeck/openai-admin-key or ~/.config/herdr/openai-admin-key,
-sent only to api.openai.com.
-
 gemini: the quota of the Google account agy is logged in to, asked with
 `agy -p /quota`. Its "3p" windows are the Claude and GPT models agy offers.
 
@@ -45,12 +41,10 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
-COSTS_URL = "https://api.openai.com/v1/organization/costs"
-ADMIN_KEYS = (".config/agentdeck/openai-admin-key", ".config/herdr/openai-admin-key")
 CODEX_REQUESTS = (
     {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "ai-usage", "version": "1"}}},
     {"method": "initialized"},
@@ -173,7 +167,6 @@ def new_account(name, plan="", email="", config_dir=""):
         "plan": plan,
         "windows": [],
         "balances": [],
-        "spend": [],
         "error": "",
     }
 
@@ -323,40 +316,6 @@ def codex_report():
     return account
 
 
-def admin_key():
-    for relative in ADMIN_KEYS:
-        try:
-            key = (HOME / relative).read_text().strip()
-        except FileNotFoundError:
-            continue
-        if key:
-            return key
-    return ""
-
-
-def openai_api_report():
-    try:
-        key = admin_key()
-        if not key:
-            return None
-        account = new_account("openai api")
-        month = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        body = fetch(f"{COSTS_URL}?start_time={int(month.timestamp())}&bucket_width=1d&limit=31", key)
-        if body.get("has_more"):
-            account["error"] = "costs span more than one page"
-            return account
-        totals = {"USD": 0.0}
-        for bucket in body["data"]:
-            for result in bucket["results"]:
-                currency = result["amount"]["currency"].upper()
-                totals[currency] = totals.get(currency, 0.0) + float(result["amount"]["value"])
-        account["spend"] = [{"currency": c, "amount": a} for c, a in totals.items()]
-    except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
-        account = new_account("openai api")
-        request_error(account, e, "check the admin key")
-    return account
-
-
 def gemini_report():
     if not shutil.which("agy"):
         return None
@@ -433,7 +392,7 @@ def render(found, as_json):
     if as_json:
         return json.dumps(found, indent=2)
     name_width = max([len("account"), *(len(a["name"]) for a in found)])
-    label_width = max([len("spent month"), *(len(w["label"]) for a in found for w in a["windows"])])
+    label_width = max([len("balance"), *(len(w["label"]) for a in found for w in a["windows"])])
     header = f"{'account':<{name_width}}  {'window':<{label_width}}  {'used':<27}  {'resets in':>9}  {'at':<15}  login"
     logins = [len(a[key]) for a in found for key in ("plan", "email")]
     rule = "─" * (len(header) + max(0, max(logins) - len("login")))
@@ -442,14 +401,13 @@ def render(found, as_json):
         rows = []  # (window, the rest of the row)
         if account["error"]:
             rows.append(("error", account["error"]))
-        elif not (account["windows"] or account["balances"] or account["spend"]):
+        elif not (account["windows"] or account["balances"]):
             rows.append(("", "no limits reported"))
         for w in account["windows"]:
             percent = w["used_percent"]
             rows.append((w["label"], f"{bar(percent)} {percent:5.1f}%  {until(w['resets_at']):<26}"))
-        for label, key in (("balance", "balances"), ("spent month", "spend")):
-            for money in account[key]:
-                rows.append((label, f"{money['amount']:.2f} {money['currency']}"))
+        for money in account["balances"]:
+            rows.append(("balance", f"{money['amount']:.2f} {money['currency']}"))
         lines.append(rule)
         # The plan and the email go down the last column, beside the account's rows.
         details = [text for text in (account["plan"], account["email"]) if text]
@@ -466,7 +424,7 @@ def render(found, as_json):
 
 def collect():
     found = [claude_report(name, path) for name, path in claude_dirs()]
-    found += [codex_report(), openai_api_report(), gemini_report()]
+    found += [codex_report(), gemini_report()]
     return [a for a in found if a]
 
 

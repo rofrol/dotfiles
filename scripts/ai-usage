@@ -417,7 +417,7 @@ def until(resets_at):
     hours, minutes = divmod(minutes, 60)
     left = f"{days}d {hours}h" if days else f"{hours}h {minutes:02}m"
     when = datetime.fromtimestamp(resets_at).astimezone()
-    return f"resets in {left:>7}  ({when:%a %d.%m %H:%M})"
+    return f"{left:>9}  {when:%a %d.%m %H:%M}"
 
 
 def bar(percent, width=20):
@@ -432,22 +432,35 @@ def bar(percent, width=20):
 def render(found, as_json):
     if as_json:
         return json.dumps(found, indent=2)
-    lines = []
-    for i, account in enumerate(found):
-        if i:
-            lines.append("")
-        details = ", ".join(filter(None, [account["plan"], account["email"]]))
-        lines.append(account["name"] + (f"  ({details})" if details else ""))
+    name_width = max([len("account"), *(len(a["name"]) for a in found)])
+    label_width = max([len("spent month"), *(len(w["label"]) for a in found for w in a["windows"])])
+    header = f"{'account':<{name_width}}  {'window':<{label_width}}  {'used':<27}  {'resets in':>9}  {'at':<15}  login"
+    logins = [len(a[key]) for a in found for key in ("plan", "email")]
+    rule = "─" * (len(header) + max(0, max(logins) - len("login")))
+    lines = [header]
+    for account in found:
+        rows = []  # (window, the rest of the row)
         if account["error"]:
-            lines.append(f"  error: {account['error']}")
+            rows.append(("error", account["error"]))
         elif not (account["windows"] or account["balances"] or account["spend"]):
-            lines.append("  no limits reported")
+            rows.append(("", "no limits reported"))
         for w in account["windows"]:
             percent = w["used_percent"]
-            lines.append(f"  {w['label']:<13} {bar(percent)} {percent:5.1f}%  {until(w['resets_at'])}".rstrip())
+            rows.append((w["label"], f"{bar(percent)} {percent:5.1f}%  {until(w['resets_at']):<26}"))
         for label, key in (("balance", "balances"), ("spent month", "spend")):
             for money in account[key]:
-                lines.append(f"  {label:<13} {money['amount']:.2f} {money['currency']}")
+                rows.append((label, f"{money['amount']:.2f} {money['currency']}"))
+        lines.append(rule)
+        # The plan and the email go down the last column, beside the account's rows.
+        details = [text for text in (account["plan"], account["email"]) if text]
+        if details:
+            rows += [("", "")] * (len(details) - len(rows))
+            for i, text in enumerate(details):
+                # Padded to the columns before it: used (27), resets in and at (26).
+                rows[i] = (rows[i][0], f"{rows[i][1] or ' ' * 55:<55}  {text}")
+        for i, (label, rest) in enumerate(rows):
+            name = account["name"] if i == 0 else ""
+            lines.append(f"{name:<{name_width}}  {label:<{label_width}}  {rest}".rstrip())
     return "\n".join(lines)
 
 

@@ -380,8 +380,14 @@ def gemini_report():
             account["error"] = failed
             return account
         found = []
+        order = ["5h", "day", "week"]  # shortest first, as the other accounts list them
+
+        def rank(bucket):
+            label = GEMINI_WINDOWS.get(bucket.get("window"), bucket.get("window"))
+            return order.index(label) if label in order else len(order)
+
         for group in data["groups"]:
-            for bucket in group["buckets"]:
+            for bucket in sorted(group["buckets"], key=rank):
                 if bucket.get("remaining_fraction") is None:
                     continue
                 window = bucket.get("window") or ""

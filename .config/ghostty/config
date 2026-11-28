@@ -38,6 +38,7 @@ keybind = ctrl+shift+w=unbind
 # https://github.com/ghostty-org/ghostty/discussions/2946
 #keybind = global:alt+grave_accent=toggle_quick_terminal
 keybind = global:f3=toggle_quick_terminal
+# F4 and F5 are quick terminals of separate instances, see quick-f4, quick-f5.
 
 keybind = cmd+opt+right=next_tab
 keybind = cmd+opt+left=previous_tab
@@ -56,15 +57,18 @@ macos-option-as-alt = left
 
 # https://www.jonashietala.se/blog/2025/01/06/first_impressions_of_ghostty/
 
-# below setting prevents to go fullscreen with cmd+enter or whth command from menu
-# unless you set mouse-hide-while-typing = true, but then tabs are disabled
-#window-decoration = false
+# all decorations off: no titlebar, no frame, square corners (kitty-like).
+# old note: this prevents going fullscreen with cmd+enter or from the menu
+# unless mouse-hide-while-typing = true (already set below); tabs are disabled
+# either way (enforced by the system on macOS)
+window-decoration = false
 #macos-non-native-fullscreen = true
 fullscreen = false
 
 # https://github.com/fredrikaverpil/dotfiles/blob/main/ghostty.conf
-# more space is taken in fullscreen
-macos-titlebar-style = tabs
+# hide the titlebar entirely (kitty-like); more space is taken in fullscreen.
+# note: the tab bar lives in the titlebar, so it is not shown either
+macos-titlebar-style = hidden
 
 #macos-titlebar-proxy-icon = hidden
 
@@ -170,3 +174,5 @@ window-inherit-font-size = false
 #keybind = global:super+s=toggle_secure_input
 # https://ghostty.org/docs/config/reference#macos-auto-secure-input
 #macos-auto-secure-input = false
+
+auto-update-channel = tip

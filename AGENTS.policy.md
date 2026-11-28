@@ -4,6 +4,9 @@
 
 Before testing or reloading Hammerspoon, read `~/.hammerspoon/AGENTS.md`: reloading through `hs` IPC crashes it, and opening its windows steals the user's keyboard focus.
 
+Test `scripts/ai-usage` on fake data (load it with `runpy` and replace its fetching functions and `HISTORY`), never by
+running it against the real accounts: repeated runs make the providers answer HTTP 429 for the user too.
+
 Commit messages in the dotfiles repository start with the area they touch, then a colon: the tool, app or script the
 change is about, e.g. `rormpc: max_fps 60`, `hammerspoon: show app icons in the launcher`, `musicdb delete: …`,
 `scripts: …`. Use the same prefix for that area's config and code (`rormpc:`, not `rormpc theme:`); a change spanning

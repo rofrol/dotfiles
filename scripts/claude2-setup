@@ -1,0 +1,58 @@
+#!/bin/sh
+# Prepare ~/.claude-2, the config directory of the second Claude subscription
+# (run by ~/scripts/claude2): what both accounts share is a link into
+# ~/.claude; the login and the account data stay per directory. Nothing that
+# exists is replaced: a path that is not the expected link is reported and the
+# script exits 1. Safe to run again.
+# Run it after the dotfiles are in place and before the first claude2, which
+# would otherwise make its own files where the links belong. Plugins and
+# per-session data (file-history, todos) are left per directory.
+# Usage: claude2-setup   (then run claude2 and log in to the second account)
+set -eu
+umask 077
+[ $# -eq 0 ] || { echo "usage: claude2-setup" >&2; exit 2; }
+first=$HOME/.claude
+second=$HOME/.claude-2
+status=0
+
+# link NAME: make $second/NAME a link to $first/NAME.
+link() {
+	from=$second/$1
+	to=$first/$1
+	if [ -L "$from" ] && [ "$(readlink "$from")" = "$to" ]; then
+		echo "ok       $1"
+	elif [ -e "$from" ] || [ -L "$from" ]; then
+		echo "CONFLICT $1: $from exists and is not a link to $to; left as it is" >&2
+		status=1
+	else
+		ln -sn "$to" "$from"
+		echo "linked   $1"
+	fi
+}
+
+mkdir -p "$first" "$second"
+if [ "$second" -ef "$first" ]; then
+	echo "claude2-setup: $second is $first itself, so both accounts would share one login" >&2
+	exit 1
+fi
+
+# Written by Claude Code as it runs: made empty if missing, so both accounts
+# share them from the first start.
+for name in projects sessions paste-cache; do
+	mkdir -p "$first/$name"
+	link "$name"
+done
+# Appending nothing creates a missing file and never truncates one.
+: >>"$first/history.jsonl"
+link history.jsonl
+
+# The owner's configuration: linked only where the first account has it.
+for name in settings.json settings.local.json CLAUDE.md rules hooks skills keybindings.json; do
+	if [ -e "$first/$name" ]; then
+		link "$name"
+	else
+		echo "skipped  $name: $first/$name is missing (run this again once it exists)"
+	fi
+done
+
+exit "$status"

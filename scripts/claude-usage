@@ -1,0 +1,250 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Print the usage limits of every Claude subscription logged in on this Mac.
+
+Usage: claude-usage [--json] [-n SECONDS]
+
+With -n the data is fetched again every SECONDS until Ctrl+C. When the API
+answers with a longer Retry-After, the next refresh waits that long instead.
+
+An account is a Claude Code config directory: ~/.claude (claude1) and each
+~/.claude-<suffix> (claude2, ...). The OAuth token is read from the keychain,
+or from <dir>/.credentials.json, and sent only to api.anthropic.com. It is
+never refreshed here: refreshing rotates it under Claude Code's feet, so an
+expired login is reported and Claude Code renews it on its next run.
+
+The usage endpoint is the one Claude Code's /usage reads; it is undocumented.
+"""
+
+import argparse
+import hashlib
+import json
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+HOME = Path.home()
+DEFAULT_DIR = HOME / ".claude"
+WINDOWS = {
+    "five_hour": "5h",
+    "seven_day": "week",
+    "seven_day_opus": "opus week",
+    "seven_day_sonnet": "sonnet week",
+}
+
+
+def accounts():
+    """(name, config dir) of every candidate account, the default first."""
+    found = [("claude1", DEFAULT_DIR)]
+    for path in sorted(HOME.glob(".claude-*")):
+        if path.is_dir():
+            suffix = path.name.removeprefix(".claude-")
+            found.append((f"claude{suffix}" if suffix.isdigit() else suffix, path))
+    return found
+
+
+def login(config_dir):
+    """The claudeAiOauth record of a config directory, or None."""
+    service = "Claude Code-credentials"
+    if config_dir != DEFAULT_DIR:
+        service += "-" + hashlib.sha256(str(config_dir).encode()).hexdigest()[:8]
+    keychain = subprocess.run(
+        ["security", "find-generic-password", "-s", service, "-w"],
+        capture_output=True,
+        text=True,
+    )
+    if keychain.returncode == 0:
+        raw = keychain.stdout
+    else:
+        try:
+            raw = (config_dir / ".credentials.json").read_text()
+        except FileNotFoundError:
+            return None
+    try:
+        oauth = json.loads(raw)["claudeAiOauth"]
+        return oauth if oauth.get("accessToken") else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def email(config_dir):
+    # The default directory keeps its state beside it, in ~/.claude.json.
+    state = HOME / ".claude.json" if config_dir == DEFAULT_DIR else config_dir / ".claude.json"
+    try:
+        return json.loads(state.read_text())["oauthAccount"]["emailAddress"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
+def fetch(token):
+    request = urllib.request.Request(
+        USAGE_URL,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "anthropic-beta": "oauth-2025-04-20",
+            "User-Agent": "claude-usage",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:  # delay: real external deadline (Anthropic's API)
+        return json.load(response)
+
+
+def timestamp(text):
+    return datetime.fromisoformat(text).timestamp() if text else None
+
+
+def windows(body):
+    """[{label, used_percent, resets_at}] of the endpoint's answer."""
+    result = []
+    for key, label in WINDOWS.items():
+        window = body.get(key) or {}
+        if window.get("utilization") is not None:
+            result.append(
+                {"label": label, "used_percent": window["utilization"], "resets_at": timestamp(window.get("resets_at"))}
+            )
+    # Per-model weekly limits.
+    for limit in body.get("limits") or []:
+        model = (limit.get("scope") or {}).get("model") or {}
+        name = (model.get("display_name") or model.get("id") or "").strip()
+        label = f"{name.lower()} week"
+        if name and limit.get("percent") is not None and all(w["label"] != label for w in result):
+            result.append(
+                {"label": label, "used_percent": limit["percent"], "resets_at": timestamp(limit.get("resets_at"))}
+            )
+    return result
+
+
+def report(name, config_dir):
+    oauth = login(config_dir)
+    if oauth is None:
+        return None
+    account = {
+        "name": name,
+        "config_dir": str(config_dir),
+        "email": email(config_dir),
+        "plan": oauth.get("subscriptionType") or "",
+        "windows": [],
+        "error": "",
+    }
+    command = "CLAUDE_ACCOUNT=1 claude" if config_dir == DEFAULT_DIR else f"CLAUDE_CONFIG_DIR={config_dir} claude"
+    renew = f"run `{command}` to renew the login"
+    expires = oauth.get("expiresAt")
+    if expires and expires / 1000 <= time.time():
+        account["error"] = f"token expired; {renew}"
+        return account
+    try:
+        account["windows"] = windows(fetch(oauth["accessToken"]))
+    except urllib.error.HTTPError as e:
+        hint = f"; {renew}" if e.code in (401, 403) else ""
+        account["error"] = f"HTTP {e.code} {e.reason}{hint}"
+        header = (e.headers.get("Retry-After") or "").strip()
+        if header:
+            account["retry_after"] = header
+            shown = header
+            if header.isdigit():
+                # Display only: nothing waits on it.
+                at = datetime.fromtimestamp(time.time() + int(header))  # delay: rate limit (Anthropic's Retry-After)
+                shown = f"{header}s {at:%Y-%m-%d %H:%M:%S}"
+            account["error"] += f", Retry-After: {shown}"
+    except (OSError, ValueError, AttributeError, TypeError) as e:
+        account["error"] = f"{type(e).__name__}: {e}"
+    return account
+
+
+def until(resets_at):
+    if resets_at is None:
+        return ""
+    minutes = max(0, int(resets_at - time.time()) // 60)
+    days, minutes = divmod(minutes, 24 * 60)
+    hours, minutes = divmod(minutes, 60)
+    left = f"{days}d {hours}h" if days else f"{hours}h {minutes:02}m"
+    when = datetime.fromtimestamp(resets_at).astimezone()
+    return f"resets in {left:>7}  ({when:%a %d.%m %H:%M})"
+
+
+def bar(percent, width=20):
+    filled = round(min(max(percent, 0), 100) / 100 * width)
+    text = "█" * filled + "░" * (width - filled)
+    if not sys.stdout.isatty():
+        return text
+    color = 31 if percent >= 90 else 33 if percent >= 70 else 32
+    return f"\033[{color}m{text}\033[0m"
+
+
+def render(found, as_json):
+    if as_json:
+        return json.dumps(found, indent=2)
+    lines = []
+    for i, account in enumerate(found):
+        if i:
+            lines.append("")
+        details = ", ".join(filter(None, [account["plan"], account["email"]]))
+        lines.append(account["name"] + (f"  ({details})" if details else ""))
+        if account["error"]:
+            lines.append(f"  error: {account['error']}")
+        elif not account["windows"]:
+            lines.append("  no limits reported")
+        for w in account["windows"]:
+            percent = w["used_percent"]
+            lines.append(f"  {w['label']:<13} {bar(percent)} {percent:5.1f}%  {until(w['resets_at'])}".rstrip())
+    return "\n".join(lines)
+
+
+def collect():
+    return [a for a in (report(name, path) for name, path in accounts()) if a]
+
+
+def seconds(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def watch(interval, as_json):
+    while True:
+        # Fetch first, so the old screen stays up while the requests run.
+        found = collect()
+        retry = [int(a["retry_after"]) for a in found if a.get("retry_after", "").isdigit()]
+        pause = max([interval, *retry])
+        if sys.stdout.isatty():
+            print("\033[H\033[2J\033[3J", end="")
+        print(render(found, as_json) if found else "claude-usage: no Claude subscription login found")
+        if not as_json:
+            now = time.time()
+            at = datetime.fromtimestamp(now + pause)  # delay: external polling (Anthropic's usage API), display only
+            print(f"\nupdated {datetime.fromtimestamp(now):%H:%M:%S}, next {at:%H:%M:%S}  (Ctrl+C to quit)")
+        sys.stdout.flush()
+        time.sleep(pause)  # delay: external polling (Anthropic's usage API) at the user's -n, or its Retry-After
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="claude-usage", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--json", action="store_true", help="print JSON")
+    parser.add_argument("-n", type=seconds, metavar="SECONDS", help="refresh every SECONDS")
+    args = parser.parse_args()
+    if args.n:
+        try:
+            watch(args.n, args.json)
+        except KeyboardInterrupt:
+            return 0
+    found = collect()
+    if not found:
+        print("claude-usage: no Claude subscription login found", file=sys.stderr)
+        return 1
+    print(render(found, args.json))
+    return 1 if any(a["error"] for a in found) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

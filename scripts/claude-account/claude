@@ -2,9 +2,10 @@
 # `claude` that picks the Claude subscription underneath. It runs the next
 # `claude` in PATH (this one skipped) on the second account (CLAUDE_CONFIG_DIR
 # ~/.claude-2, as ~/scripts/claude2) when the FIRST account's weekly use is
-# 90% or more, else on the first. The figure is AgentDeck's ad-usage cache, an
-# external observation read once per start; the second account's use is never
-# read.
+# 90% or more, else on the first. The figure is ai-usage's store (written by its
+# launchd service), read once per start; with an error on the account, a past
+# reset or no store it is unknown and the first account is used. The second
+# account's use is never read.
 #  - CLAUDE_CONFIG_DIR already set: the caller chose (claude2, AgentDeck's
 #    handoff); nothing is changed.
 #  - -c/--continue/-r/--resume are picked like any start: ~/.claude-2 links
@@ -41,8 +42,8 @@ case "${CLAUDE_ACCOUNT:-}" in
 1) exec "$next" "$@" ;;
 2) second "$@" ;;
 esac
-cache="$HOME/Library/Application Support/agentdeck/usage/usage-cache.json"
-used=$(jq -r --argjson now "$(date +%s)" '[.providers.claude.usage.windows[]? | select(.id == "weekly" and .resets_at > $now) | .used_percent] | first // empty' "$cache" 2>/dev/null || true)
+store="$HOME/.local/state/ai-usage/store.json"
+used=$(jq -r --argjson now "$(date +%s)" '[.accounts.claude1 | select(.error == "") | .windows[]? | select(.label == "week" and (.resets_at // 0) > $now) | .used_percent] | first // empty' "$store" 2>/dev/null || true)
 if [ -n "$used" ] && [ "$(printf '%s\n' "$used" | awk '{print ($1 >= 90) ? 1 : 0}')" = 1 ]; then
 	second "$@"
 fi

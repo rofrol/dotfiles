@@ -31,17 +31,21 @@ uses the Codex CLI's own login ($CODEX_HOME, else ~/.codex).
 gemini: the quota of the Google account agy is logged in to, asked with
 `agy -p /quota`. Its "3p" windows are the Claude and GPT models agy offers.
 
-d1..d7: the days of a weekly window, counted from its start (7 days before its
-reset). A cell is what that day used, in percent of a day's budget (1/7 of the
-week, so 100% is an even pace). The providers report only the week's total, so
-the store keeps, for 3 weeks, the runs of equal readings, and a day is the
-difference between the last totals known of two days: use after a day's last
-reading counts to the next day read. "*" marks a cell that also holds earlier
-days nothing was read on; "·" is a day with nothing known, or still to come. The days are 24
-h from the reset's time of day, so they differ between rows, and today's is not
-over. A total in whole percents moves a cell by 7. A negative cell means the
-provider lowered the total. A weekly row with no reset time has no cells, and
-nothing is kept for a claude account whose email cannot be read.
+The day columns ("Su 22") are the last 8 local calendar days, today the last
+and not over; 8, because a weekly window (it starts 7 days before its reset)
+usually touches at most 8 dates. A date before the first column is not shown:
+the early days of a window that is over, or, on the last day of a week with a
+daylight saving change that touches 9 dates, its first. A cell is what that day
+used of the window, in percentage points of the week (pp): green up to an even
+day's 1/7 of it, yellow up to 2/7, red past that. The providers report only the
+week's total, so the store keeps, for 3 weeks, the runs of equal readings, and
+a day is how far its totals rose above the highest one before it: use after a
+day's last reading counts to the next day read, and a total the provider
+lowered is not counted until it is passed again. "*" marks a cell that also
+holds earlier days nothing is known of. "·" is a day with nothing known; a day
+outside the window is empty. The first and last day of a window are only partly
+in it. A weekly row with no reset time has no cells, and nothing is kept for a
+claude account whose email cannot be read.
 
 The sources are the ones AgentDeck's ad-usage reads.
 """
@@ -63,7 +67,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
@@ -78,6 +82,8 @@ CLI_DEADLINE = 20  # delay: real external deadline (the provider's API behind it
 STATE = Path.home() / ".local/state/ai-usage"
 DAY = 24 * 60 * 60
 KEEP = 21 * DAY
+DAY_COLUMNS = 8  # the dates a week usually touches
+DAY_WIDTH = 7  # "100pp*" and a space before it
 SERVICE_INTERVAL = 600  # delay: external polling (provider usage APIs), the StartInterval of the launchd agent
 GEMINI_WINDOWS = {"weekly": "week", "daily": "day", "five_hour": "5h"}
 HOME = Path.home()
@@ -460,23 +466,27 @@ def history_key(account, label):
     return "/".join((account["name"], account["email"], label))
 
 
+def midnight(day):
+    """The first instant of a local calendar day."""
+    return datetime(day.year, day.month, day.day).timestamp()
+
+
 def day_cells(week, now):
-    """The 7 cells of a week from its runs."""
+    """[{date, points, includes_earlier}] of the days up to today a run of readings reaches into."""
     start = week["resets_at"] - 7 * DAY
-    today = int((now - start) // DAY)
+    day = date.fromtimestamp(start)
+    last = date.fromtimestamp(min(now, week["resets_at"] - 1))
     cells = []
-    last_day, last_used = -1, 0.0  # a window starts unused
-    for day in range(7):
-        begin, end = start + day * DAY, start + (day + 1) * DAY
-        used = None
-        for run in week["runs"]:  # in time order, so the last one that reaches into the day wins
-            if run["first_observed"] < end and run["last_observed"] >= begin:
-                used = run["used"]
-        if used is None or day > today:
-            cells.append(None)
-            continue
-        cells.append({"percent_of_day": (used - last_used) * 7, "includes_earlier": day - last_day > 1})
-        last_day, last_used = day, used
+    counted = 0.0  # the highest total so far; a window starts unused
+    expected = day  # the first day whose use is not in a cell yet
+    while day <= last:
+        after = day + timedelta(days=1)
+        begin, end = max(midnight(day), start), min(midnight(after), week["resets_at"])
+        if any(r["first_observed"] < end and r["last_observed"] >= begin for r in week["runs"]):
+            high = max([counted, *(r["used"] for r in week["runs"] if r["first_observed"] < end)])
+            cells.append({"date": day.isoformat(), "points": high - counted, "includes_earlier": day > expected})
+            counted, expected = high, after
+        day = after
     return cells
 
 
@@ -579,15 +589,32 @@ def accounts(store, now):
     return found
 
 
-def day_columns(days):
+def day_color(points):
+    """A day's pace against an even week's day, in AgentDeck's colours."""
+    return 31 if points > 200 / 7 else 33 if points > 100 / 7 else 32
+
+
+def day_columns(week, dates, now):
+    """The cells of one weekly window under the DATES columns; blank without days."""
+    days = week.get("days")
+    if days is None:
+        return " " * (DAY_WIDTH * len(dates))
+    known = {date.fromisoformat(cell["date"]): cell for cell in days}
+    first = date.fromtimestamp(week["resets_at"] - 7 * DAY)
+    last = date.fromtimestamp(min(now, week["resets_at"] - 1))
     texts = []
-    for cell in days or [None] * 7:
+    for day in dates:
+        cell = known.get(day)
         if cell is None:
-            texts.append("· ")
-        else:
-            percent = round(cell["percent_of_day"])  # an int, so never "-0"
-            texts.append(f"{percent}%" + ("*" if cell["includes_earlier"] else " "))
-    return "".join(f"{text:>6}" for text in texts) if days else " " * 42
+            texts.append(f"{'· ' if first <= day <= last else '':>{DAY_WIDTH}}")
+            continue
+        points, earlier = cell["points"], cell["includes_earlier"]
+        text = f"{round(points)}pp" + ("*" if earlier else " ")
+        padding = " " * (DAY_WIDTH - len(text))
+        if sys.stdout.isatty():
+            text = f"\033[{day_color(points)}m{text}\033[0m"
+        texts.append(padding + text)
+    return "".join(texts)
 
 
 def until(resets_at):
@@ -619,12 +646,14 @@ def age(at):
     return f"{minutes // 60} h ago" if minutes < 48 * 60 else f"{minutes // (24 * 60)} d ago"
 
 
-def render(found, as_json):
+def render(found, as_json, now):
     if as_json:
         return json.dumps(found, indent=2)
     name_width = max([len("account"), *(len(a["name"]) for a in found)])
     label_width = max([len("balance"), *(len(w["label"]) for a in found for w in a["windows"])])
-    day_heads = "".join(f"   d{day} " for day in range(1, 8))
+    today = date.fromtimestamp(now)
+    dates = [today - timedelta(days=back) for back in reversed(range(DAY_COLUMNS))]
+    day_heads = "".join(f"{f'{day:%a}'[:2]} {day:%d}".rjust(DAY_WIDTH - 1) + " " for day in dates)
     header = f"{'account':<{name_width}}  {'window':<{label_width}}  {'used':<27}  {'resets in':>9}  {'at':<15}  {day_heads}  login"
     logins = [len(a[key]) for a in found for key in ("plan", "email")]
     rule = "─" * (len(header) + max(0, max(logins) - len("login")))
@@ -640,7 +669,7 @@ def render(found, as_json):
             rows.append(("", "no limits reported"))
         for w in account["windows"]:
             percent = w["used_percent"]
-            rows.append((w["label"], f"{bar(percent)} {percent:5.1f}%  {until(w['resets_at']):<26}  {day_columns(w.get('days'))}"))
+            rows.append((w["label"], f"{bar(percent)} {percent:5.1f}%  {until(w['resets_at']):<26}  {day_columns(w, dates, now)}"))
         for money in account["balances"]:
             rows.append(("balance", f"{money['amount']:.2f} {money['currency']}"))
         lines.append(rule)
@@ -650,10 +679,10 @@ def render(found, as_json):
         if details:
             rows += [("", "")] * (len(details) - len(rows))
             for i, text in enumerate(details):
-                # Padded to the columns before it: used (27), resets in and at (26), the days (42).
-                # A coloured bar's escape codes take no room on the screen.
+                # Padded to the columns before it: used (27), resets in and at (26), the days.
+                # A colour's escape codes take no room on the screen.
                 shown = re.sub(r"\033\[[0-9;]*m", "", rows[i][1])
-                rows[i] = (rows[i][0], rows[i][1] + " " * max(0, 99 - len(shown)) + f"  {text}")
+                rows[i] = (rows[i][0], rows[i][1] + " " * max(0, 57 + DAY_WIDTH * DAY_COLUMNS - len(shown)) + f"  {text}")
         for i, (label, rest) in enumerate(rows):
             name = account["name"] if i == 0 else ""
             lines.append(f"{name:<{name_width}}  {label:<{label_width}}  {rest}".rstrip())
@@ -679,11 +708,12 @@ def record():
 def show(as_json):
     """Prints the saved accounts and returns the exit status."""
     store = load_store()
-    found = accounts(store, time.time())
+    now = time.time()
+    found = accounts(store, now)
     if not found:
         print("ai-usage: nothing saved yet; the service or `ai-usage --live` collects", file=sys.stderr)
         return 1
-    print(render(found, as_json))
+    print(render(found, as_json, now))
     if not as_json:
         at = store["collected_at"]
         if at is None:

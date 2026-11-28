@@ -4,7 +4,6 @@
 # here (lazygit, nvim, agents) see the right repo wherever they run git.
 # Sourced by ~/.zshrc. Disable with DOTFILES_AUTO=0; `don` still forces it.
 
-export DOTFILES_AUTO=1
 # first in PATH, also after brew shellenv / nvm reorder it
 path=("$HOME/scripts/dotfiles-shim" ${path:#$HOME/scripts/dotfiles-shim})
 rehash

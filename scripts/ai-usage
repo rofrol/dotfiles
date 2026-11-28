@@ -441,15 +441,23 @@ def watch(interval, as_json):
         found = collect()
         retry = [int(a["retry_after"]) for a in found if a.get("retry_after", "").isdigit()]
         pause = max([interval, *retry])
-        if sys.stdout.isatty():
-            print("\033[H\033[2J\033[3J", end="")
-        print(render(found, as_json) if found else "ai-usage: no account found")
-        if not as_json:
+        updated = time.time()
+        due = updated + pause  # delay: external polling (the providers' usage APIs) at the user's -n, or a Retry-After
+        while True:
             now = time.time()
-            at = datetime.fromtimestamp(now + pause)  # delay: external polling (the providers' usage APIs), display only
-            print(f"\nupdated {datetime.fromtimestamp(now):%H:%M:%S}, next {at:%H:%M:%S}  (Ctrl+C to quit)")
-        sys.stdout.flush()
-        time.sleep(pause)  # delay: external polling (the providers' usage APIs) at the user's -n, or a Retry-After
+            if sys.stdout.isatty():
+                print("\033[H\033[2J\033[3J", end="")
+            print(render(found, as_json) if found else "ai-usage: no account found")
+            if not as_json:
+                ago = int(now - updated) // 60
+                times = f"{datetime.fromtimestamp(updated):%H:%M:%S} ({ago} min ago), next {datetime.fromtimestamp(due):%H:%M:%S}"
+                print(f"\nupdated {times}  (Ctrl+C to quit)")
+            sys.stdout.flush()
+            # A terminal is redrawn every minute, so the ages and countdowns stay true; nothing is fetched.
+            step = 60 - (now - updated) % 60 if sys.stdout.isatty() else due - now
+            time.sleep(max(0, min(step, due - now)))  # interval: wall clock (read-only observer)
+            if time.time() >= due:  # delay: external polling (the providers' usage APIs), the next fetch
+                break
 
 
 def main():

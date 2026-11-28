@@ -10,6 +10,10 @@ Picks the dotfiles repository per git call when the cwd is HOME or a path that
 `GIT_DIR` is not exported, so tools started from HOME (lazygit, nvim, agents)
 see the right repository wherever they run git.
 
+It needs only `PATH`: unset `DOTFILES_AUTO` and `DOTFILES_HOME` default to `1`
+and `~/personal_projects/dotfiles`, so processes that never ran zsh startup files
+(an app or launchd child) get the same behaviour. `DOTFILES_AUTO=0` disables it.
+
 ## Loading the policy
 
 The dotfiles development policy is `~/AGENTS.policy.md`. Agents are sent to it by

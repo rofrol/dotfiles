@@ -14,6 +14,11 @@ REAL=${DOTFILES_REAL_GIT:-/opt/homebrew/bin/git}
 [ -x "$REAL" ] || REAL=/usr/bin/git
 WT=$HOME
 
+# Defaults, so the shim also works in a process that never ran zsh startup files
+# (an app or launchd child with only PATH set). DOTFILES_AUTO=0 still disables it.
+: "${DOTFILES_AUTO:=1}"
+: "${DOTFILES_HOME:=$HOME/personal_projects/dotfiles}"
+
 # Dotfiles GIT_DIR inherited from an old `don` shell: drop it inside a nested
 # repo, so e.g. an agent started in ~ does not commit there into dotfiles.
 if [ -n "$DOTFILES_HOME" ] && [ "${GIT_DIR-}" = "$DOTFILES_HOME" ]; then

@@ -9,6 +9,7 @@ jhebpo Remove roagent from the global agent rules (`~/.claude/CLAUDE.md`, "Conte
 
 ## Proposed
 
+gp7n4x git: go back from the pinned Homebrew HEAD build to a released git once a release excludes `.lake` correctly
 kgfa4s Maybe, only if the ChatGPT quota starts blocking work or raw search results are needed: try Serper (https://serper.dev, Google results, $1 per 1000 queries, 2,500 free, $50 minimum purchase) as pi's search backend instead of Luna.
 s4fgxo mise: make the tracked global config need no trust, so node works in worktrees of this repository.
 jlzxrm scripts: burned-subs-scan is not selective enough on a whole film.

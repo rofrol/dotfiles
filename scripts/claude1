@@ -1,0 +1,6 @@
+#!/bin/sh
+# Run Claude Code on the first subscription (its default config directory),
+# whatever the first account's use is: the counterpart of claude2. `claude`
+# (~/scripts/claude-account) picks the account itself.
+# Usage: claude1 [claude arguments]
+exec env -u CLAUDE_CONFIG_DIR CLAUDE_ACCOUNT=1 claude "$@"

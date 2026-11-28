@@ -87,3 +87,6 @@ fi
 # Zig; Homebrew's zig moved to 0.17. Its build.rs reads ZIG (CI uses
 # setup-zig instead). Installed from ziglang.org into ~/.local/share/zig.
 export ZIG="$HOME/.local/share/zig/0.16.0/zig"
+
+# claude picks the subscription underneath (~/scripts/claude-account/claude)
+export PATH="$HOME/scripts/claude-account:$PATH"

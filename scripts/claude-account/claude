@@ -1,0 +1,49 @@
+#!/bin/sh
+# `claude` that picks the Claude subscription underneath. It runs the next
+# `claude` in PATH (this one skipped) on the second account (CLAUDE_CONFIG_DIR
+# ~/.claude-2, as ~/scripts/claude2) when the FIRST account's weekly use is
+# 90% or more, else on the first. The figure is AgentDeck's ad-usage cache, an
+# external observation read once per start; the second account's use is never
+# read.
+#  - CLAUDE_CONFIG_DIR already set: the caller chose (claude2, AgentDeck's
+#    handoff); nothing is changed.
+#  - -c/--continue/-r/--resume are picked like any start: ~/.claude-2 links
+#    history.jsonl, projects and sessions to ~/.claude, so both accounts see
+#    the same prompts and can resume the same sessions.
+#  - CLAUDE_ACCOUNT=1 or 2 forces the account (claude1 and claude2 use it).
+# Order-safe beside claude-own-history's wrapper: the real binary (the first
+# `claude` in PATH that is not a script) is named in CLAUDE_OWN_HISTORY_REAL,
+# so that wrapper never searches PATH and finds this one again.
+set -eu
+self=$(realpath "$0")
+next=
+bin=
+old_ifs=$IFS
+IFS=:
+for dir in $PATH; do
+	c=$dir/claude
+	if [ -x "$c" ] && [ ! -d "$c" ] && [ "$(realpath "$c")" != "$self" ]; then
+		[ -n "$next" ] || next=$c
+		if [ -z "$bin" ] && [ "$(head -c 2 "$c")" != "#!" ]; then
+			bin=$c
+		fi
+	fi
+done
+IFS=$old_ifs
+if [ -z "$next" ] || [ -z "$bin" ]; then
+	echo "claude (account picker): no real claude binary found in PATH" >&2
+	exit 127
+fi
+export CLAUDE_OWN_HISTORY_REAL="${CLAUDE_OWN_HISTORY_REAL:-$bin}"
+second() { CLAUDE_CONFIG_DIR="$HOME/.claude-2" exec "$next" "$@"; }
+[ -n "${CLAUDE_CONFIG_DIR:-}" ] && exec "$next" "$@"
+case "${CLAUDE_ACCOUNT:-}" in
+1) exec "$next" "$@" ;;
+2) second "$@" ;;
+esac
+cache="$HOME/Library/Application Support/agentdeck/usage/usage-cache.json"
+used=$(jq -r --argjson now "$(date +%s)" '[.providers.claude.usage.windows[]? | select(.id == "weekly" and .resets_at > $now) | .used_percent] | first // empty' "$cache" 2>/dev/null || true)
+if [ -n "$used" ] && [ "$(printf '%s\n' "$used" | awk '{print ($1 >= 90) ? 1 : 0}')" = 1 ]; then
+	second "$@"
+fi
+exec "$next" "$@"

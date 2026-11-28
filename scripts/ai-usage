@@ -1,0 +1,439 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Print the usage limits of the Claude and OpenAI accounts set up on this Mac.
+
+Usage: ai-usage [--json] [-n SECONDS]
+
+With -n the data is fetched again every SECONDS until Ctrl+C. When an API
+answers with a longer Retry-After, the next refresh waits that long instead.
+
+claude: an account is a Claude Code config directory: ~/.claude (claude1) and
+each ~/.claude-<suffix> (claude2, ...). The OAuth token is read from the
+keychain, or from <dir>/.credentials.json, and sent only to api.anthropic.com.
+It is never refreshed here: refreshing rotates it under Claude Code's feet, so
+an expired login is reported and Claude Code renews it on its next run. The
+usage endpoint is the one Claude Code's /usage reads; it is undocumented.
+
+codex: the ChatGPT subscription's limits, asked of `codex app-server`, which
+uses the Codex CLI's own login ($CODEX_HOME, else ~/.codex).
+
+openai api: this month's API spend (UTC), read with the admin key in
+~/.config/agentdeck/openai-admin-key or ~/.config/herdr/openai-admin-key,
+sent only to api.openai.com.
+
+The sources are the ones AgentDeck's ad-usage reads.
+"""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+COSTS_URL = "https://api.openai.com/v1/organization/costs"
+ADMIN_KEYS = (".config/agentdeck/openai-admin-key", ".config/herdr/openai-admin-key")
+CODEX_REQUESTS = (
+    {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "ai-usage", "version": "1"}}},
+    {"method": "initialized"},
+    {"id": 2, "method": "account/rateLimits/read"},
+    {"id": 3, "method": "account/read", "params": {}},
+)
+HOME = Path.home()
+DEFAULT_DIR = HOME / ".claude"
+WINDOWS = {
+    "five_hour": "5h",
+    "seven_day": "week",
+    "seven_day_opus": "opus week",
+    "seven_day_sonnet": "sonnet week",
+}
+
+
+def claude_dirs():
+    """(name, config dir) of every candidate Claude account, the default first."""
+    found = [("claude1", DEFAULT_DIR)]
+    for path in sorted(HOME.glob(".claude-*")):
+        if path.is_dir():
+            suffix = path.name.removeprefix(".claude-")
+            found.append((f"claude{suffix}" if suffix.isdigit() else suffix, path))
+    return found
+
+
+def login(config_dir):
+    """The claudeAiOauth record of a config directory, or None."""
+    service = "Claude Code-credentials"
+    if config_dir != DEFAULT_DIR:
+        service += "-" + hashlib.sha256(str(config_dir).encode()).hexdigest()[:8]
+    keychain = subprocess.run(
+        ["security", "find-generic-password", "-s", service, "-w"],
+        capture_output=True,
+        text=True,
+    )
+    if keychain.returncode == 0:
+        raw = keychain.stdout
+    else:
+        try:
+            raw = (config_dir / ".credentials.json").read_text()
+        except FileNotFoundError:
+            return None
+    try:
+        oauth = json.loads(raw)["claudeAiOauth"]
+        return oauth if oauth.get("accessToken") else None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def email(config_dir):
+    # The default directory keeps its state beside it, in ~/.claude.json.
+    state = HOME / ".claude.json" if config_dir == DEFAULT_DIR else config_dir / ".claude.json"
+    try:
+        return json.loads(state.read_text())["oauthAccount"]["emailAddress"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the Authorization header to another host."""
+
+    def redirect_request(self, *args):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+def fetch(url, token, headers={}):
+    # http.client quotes a bad header value, the secret, in its error.
+    if not (token.isascii() and token.isprintable() and len(token.split()) == 1):
+        raise ValueError("the token or key has unexpected characters")
+    request = urllib.request.Request(
+        url, headers={"Authorization": f"Bearer {token}", "User-Agent": "ai-usage", **headers}
+    )
+    with OPENER.open(request, timeout=20) as response:  # delay: real external deadline (the provider's API)
+        return json.load(response)
+
+
+def timestamp(text):
+    return datetime.fromisoformat(text).timestamp() if text else None
+
+
+def number(value):
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"not a finite number: {result}")
+    return result
+
+
+def windows(body):
+    """[{label, used_percent, resets_at}] of the endpoint's answer."""
+    result = []
+    for key, label in WINDOWS.items():
+        window = body.get(key) or {}
+        if window.get("utilization") is not None:
+            result.append(
+                {"label": label, "used_percent": number(window["utilization"]), "resets_at": timestamp(window.get("resets_at"))}
+            )
+    # Per-model weekly limits.
+    for limit in body.get("limits") or []:
+        model = (limit.get("scope") or {}).get("model") or {}
+        name = (model.get("display_name") or model.get("id") or "").strip()
+        label = f"{name.lower()} week"
+        if name and limit.get("percent") is not None and all(w["label"] != label for w in result):
+            result.append(
+                {"label": label, "used_percent": number(limit["percent"]), "resets_at": timestamp(limit.get("resets_at"))}
+            )
+    return result
+
+
+def new_account(name, plan="", email="", config_dir=""):
+    return {
+        "name": name,
+        "config_dir": config_dir,
+        "email": email,
+        "plan": plan,
+        "windows": [],
+        "balances": [],
+        "spend": [],
+        "error": "",
+    }
+
+
+def request_error(account, error, hint=""):
+    """Records a failed HTTP request, with its Retry-After, in the account."""
+    if not isinstance(error, urllib.error.HTTPError):
+        account["error"] = f"{type(error).__name__}: {error}"
+        return
+    account["error"] = f"HTTP {error.code} {error.reason}"
+    if hint and error.code in (401, 403):
+        account["error"] += f"; {hint}"
+    header = (error.headers.get("Retry-After") or "").strip()
+    if header:
+        account["retry_after"] = header
+        shown = header
+        if header.isdigit():
+            # Display only: nothing waits on it.
+            at = datetime.fromtimestamp(time.time() + int(header))  # delay: rate limit (the provider's Retry-After)
+            shown = f"{header}s {at:%Y-%m-%d %H:%M:%S}"
+        account["error"] += f", Retry-After: {shown}"
+
+
+def claude_report(name, config_dir):
+    oauth = login(config_dir)
+    if oauth is None:
+        return None
+    account = new_account(name, oauth.get("subscriptionType") or "", email(config_dir), str(config_dir))
+    command = "CLAUDE_ACCOUNT=1 claude" if config_dir == DEFAULT_DIR else f"CLAUDE_CONFIG_DIR={config_dir} claude"
+    renew = f"run `{command}` to renew the login"
+    expires = oauth.get("expiresAt")
+    if expires and expires / 1000 <= time.time():
+        account["error"] = f"token expired; {renew}"
+        return account
+    try:
+        body = fetch(USAGE_URL, oauth["accessToken"], {"anthropic-beta": "oauth-2025-04-20"})
+        account["windows"] = windows(body)
+    except (OSError, ValueError, AttributeError, TypeError) as e:
+        request_error(account, e, renew)
+    return account
+
+
+def codex_answers():
+    """{id: answer} of `codex app-server` to the rate limits and account requests."""
+    server = subprocess.Popen(
+        ["codex", "app-server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+
+    def end():
+        try:
+            os.killpg(server.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    # Ending the server's process group closes its stdout, which ends the read below.
+    deadline = threading.Timer(20, end)  # delay: real external deadline (OpenAI's API behind codex app-server)
+    deadline.start()
+    answers = {}
+    try:
+        server.stdin.write("".join(json.dumps({"jsonrpc": "2.0", **r}) + "\n" for r in CODEX_REQUESTS))
+        server.stdin.flush()
+        for line in server.stdout:
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(message, dict) and "method" not in message and message.get("id") in (2, 3):
+                answers[message["id"]] = message
+                if len(answers) == 2:
+                    break
+    finally:
+        deadline.cancel()
+        deadline.join()
+        end()
+        server.wait()
+        server.stdout.close()
+        try:
+            server.stdin.close()
+        except BrokenPipeError:
+            pass
+    return answers
+
+
+def window_label(minutes, fallback):
+    if minutes == 300:
+        return "5h"
+    if minutes == 10080:
+        return "week"
+    if minutes and minutes % 1440 == 0:
+        return f"{minutes // 1440}d"
+    if minutes and minutes % 60 == 0:
+        return f"{minutes // 60}h"
+    return fallback
+
+
+def codex_report():
+    config_dir = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
+    if not config_dir.is_dir() or not shutil.which("codex"):
+        return None
+    account = new_account("codex", config_dir=str(config_dir))
+    try:
+        answers = codex_answers()
+        who = (answers.get(3, {}).get("result") or {}).get("account") or {}
+        account["email"] = who.get("email") or ""
+        account["plan"] = who.get("planType") or ""
+        answer = answers.get(2)
+        if answer is None:
+            account["error"] = "codex app-server gave no answer"
+            return account
+        if "error" in answer:
+            message = answer["error"].get("message", "unknown error")
+            hint = "; run `codex login`" if "authentication" in message else ""
+            account["error"] = f"{message}{hint}"
+            return account
+        limits = (answer.get("result") or {}).get("rateLimits")
+        if not limits:
+            account["error"] = "no rate limits reported; is codex logged in with ChatGPT?"
+            return account
+        account["plan"] = limits.get("planType") or account["plan"]
+        for key in ("primary", "secondary"):
+            window = limits.get(key)
+            if window:
+                account["windows"].append(
+                    {
+                        "label": window_label(window.get("windowDurationMins"), key),
+                        "used_percent": number(window["usedPercent"]),
+                        "resets_at": None if window.get("resetsAt") is None else number(window["resetsAt"]),
+                    }
+                )
+        credit = limits.get("credits") or {}
+        if credit.get("hasCredits") and not credit.get("unlimited"):
+            account["balances"].append({"currency": "credits", "amount": float(credit["balance"])})
+    except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
+        account["error"] = f"{type(e).__name__}: {e}"
+    return account
+
+
+def admin_key():
+    for relative in ADMIN_KEYS:
+        try:
+            key = (HOME / relative).read_text().strip()
+        except FileNotFoundError:
+            continue
+        if key:
+            return key
+    return ""
+
+
+def openai_api_report():
+    try:
+        key = admin_key()
+        if not key:
+            return None
+        account = new_account("openai api")
+        month = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        body = fetch(f"{COSTS_URL}?start_time={int(month.timestamp())}&bucket_width=1d&limit=31", key)
+        if body.get("has_more"):
+            account["error"] = "costs span more than one page"
+            return account
+        totals = {"USD": 0.0}
+        for bucket in body["data"]:
+            for result in bucket["results"]:
+                currency = result["amount"]["currency"].upper()
+                totals[currency] = totals.get(currency, 0.0) + float(result["amount"]["value"])
+        account["spend"] = [{"currency": c, "amount": a} for c, a in totals.items()]
+    except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
+        account = new_account("openai api")
+        request_error(account, e, "check the admin key")
+    return account
+
+
+def until(resets_at):
+    if resets_at is None:
+        return ""
+    minutes = max(0, int(resets_at - time.time()) // 60)
+    days, minutes = divmod(minutes, 24 * 60)
+    hours, minutes = divmod(minutes, 60)
+    left = f"{days}d {hours}h" if days else f"{hours}h {minutes:02}m"
+    when = datetime.fromtimestamp(resets_at).astimezone()
+    return f"resets in {left:>7}  ({when:%a %d.%m %H:%M})"
+
+
+def bar(percent, width=20):
+    filled = round(min(max(percent, 0), 100) / 100 * width)
+    text = "█" * filled + "░" * (width - filled)
+    if not sys.stdout.isatty():
+        return text
+    color = 31 if percent >= 90 else 33 if percent >= 70 else 32
+    return f"\033[{color}m{text}\033[0m"
+
+
+def render(found, as_json):
+    if as_json:
+        return json.dumps(found, indent=2)
+    lines = []
+    for i, account in enumerate(found):
+        if i:
+            lines.append("")
+        details = ", ".join(filter(None, [account["plan"], account["email"]]))
+        lines.append(account["name"] + (f"  ({details})" if details else ""))
+        if account["error"]:
+            lines.append(f"  error: {account['error']}")
+        elif not (account["windows"] or account["balances"] or account["spend"]):
+            lines.append("  no limits reported")
+        for w in account["windows"]:
+            percent = w["used_percent"]
+            lines.append(f"  {w['label']:<13} {bar(percent)} {percent:5.1f}%  {until(w['resets_at'])}".rstrip())
+        for label, key in (("balance", "balances"), ("spent month", "spend")):
+            for money in account[key]:
+                lines.append(f"  {label:<13} {money['amount']:.2f} {money['currency']}")
+    return "\n".join(lines)
+
+
+def collect():
+    found = [claude_report(name, path) for name, path in claude_dirs()]
+    found += [codex_report(), openai_api_report()]
+    return [a for a in found if a]
+
+
+def seconds(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def watch(interval, as_json):
+    while True:
+        # Fetch first, so the old screen stays up while the requests run.
+        found = collect()
+        retry = [int(a["retry_after"]) for a in found if a.get("retry_after", "").isdigit()]
+        pause = max([interval, *retry])
+        if sys.stdout.isatty():
+            print("\033[H\033[2J\033[3J", end="")
+        print(render(found, as_json) if found else "ai-usage: no account found")
+        if not as_json:
+            now = time.time()
+            at = datetime.fromtimestamp(now + pause)  # delay: external polling (the providers' usage APIs), display only
+            print(f"\nupdated {datetime.fromtimestamp(now):%H:%M:%S}, next {at:%H:%M:%S}  (Ctrl+C to quit)")
+        sys.stdout.flush()
+        time.sleep(pause)  # delay: external polling (the providers' usage APIs) at the user's -n, or a Retry-After
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="ai-usage", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--json", action="store_true", help="print JSON")
+    parser.add_argument("-n", type=seconds, metavar="SECONDS", help="refresh every SECONDS")
+    args = parser.parse_args()
+    if args.n:
+        try:
+            watch(args.n, args.json)
+        except KeyboardInterrupt:
+            return 0
+    found = collect()
+    if not found:
+        print("ai-usage: no account found", file=sys.stderr)
+        return 1
+    print(render(found, args.json))
+    return 1 if any(a["error"] for a in found) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

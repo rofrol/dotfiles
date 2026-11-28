@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Print the usage limits of the Claude and OpenAI accounts set up on this Mac.
+"""Print the usage limits of the Claude, OpenAI and Gemini accounts set up on this Mac.
 
 Usage: ai-usage [--json] [-n SECONDS]
 
@@ -24,10 +24,14 @@ openai api: this month's API spend (UTC), read with the admin key in
 ~/.config/agentdeck/openai-admin-key or ~/.config/herdr/openai-admin-key,
 sent only to api.openai.com.
 
+gemini: the quota of the Google account agy is logged in to, asked with
+`agy -p /quota`. Its "3p" windows are the Claude and GPT models agy offers.
+
 The sources are the ones AgentDeck's ad-usage reads.
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -36,6 +40,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -52,6 +57,8 @@ CODEX_REQUESTS = (
     {"id": 2, "method": "account/rateLimits/read"},
     {"id": 3, "method": "account/read", "params": {}},
 )
+CLI_DEADLINE = 20  # delay: real external deadline (the provider's API behind its CLI)
+GEMINI_WINDOWS = {"weekly": "week", "daily": "day", "five_hour": "5h"}
 HOME = Path.home()
 DEFAULT_DIR = HOME / ".claude"
 WINDOWS = {
@@ -209,28 +216,45 @@ def claude_report(name, config_dir):
     return account
 
 
-def codex_answers():
-    """{id: answer} of `codex app-server` to the rate limits and account requests."""
-    server = subprocess.Popen(
-        ["codex", "app-server"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
+@contextlib.contextmanager
+def own_group(deadline, command, **options):
+    """A child in a process group of its own, killed with it at the deadline or on leaving."""
+    options.setdefault("stdout", subprocess.PIPE)
+    child = subprocess.Popen(
+        command,
         stderr=subprocess.DEVNULL,
         text=True,
         start_new_session=True,
+        **options,
     )
 
     def end():
         try:
-            os.killpg(server.pid, signal.SIGKILL)
+            os.killpg(child.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
 
-    # Ending the server's process group closes its stdout, which ends the read below.
-    deadline = threading.Timer(20, end)  # delay: real external deadline (OpenAI's API behind codex app-server)
-    deadline.start()
-    answers = {}
+    # Ending the group closes the child's stdout, which ends the caller's read.
+    timer = threading.Timer(deadline, end)  # delay: real external deadline (the provider's API behind its CLI)
+    timer.start()
     try:
+        yield child
+    finally:
+        timer.cancel()
+        timer.join()
+        end()
+        child.wait()
+        if child.stdout:
+            child.stdout.close()
+        if child.stdin:
+            with contextlib.suppress(BrokenPipeError):
+                child.stdin.close()
+
+
+def codex_answers():
+    """{id: answer} of `codex app-server` to the rate limits and account requests."""
+    answers = {}
+    with own_group(CLI_DEADLINE, ["codex", "app-server"], stdin=subprocess.PIPE) as server:
         server.stdin.write("".join(json.dumps({"jsonrpc": "2.0", **r}) + "\n" for r in CODEX_REQUESTS))
         server.stdin.flush()
         for line in server.stdout:
@@ -242,16 +266,6 @@ def codex_answers():
                 answers[message["id"]] = message
                 if len(answers) == 2:
                     break
-    finally:
-        deadline.cancel()
-        deadline.join()
-        end()
-        server.wait()
-        server.stdout.close()
-        try:
-            server.stdin.close()
-        except BrokenPipeError:
-            pass
     return answers
 
 
@@ -343,6 +357,52 @@ def openai_api_report():
     return account
 
 
+def gemini_report():
+    if not shutil.which("agy"):
+        return None
+    account = new_account("gemini")
+    failed = "agy /quota failed; is agy logged in? (run `agy`)"
+    try:
+        # From a neutral directory, so agy picks up no project.
+        # A file, not a pipe: the wait is for agy's exit, which no helper holding its output can delay.
+        command = ["agy", "-p", "/quota", "--output-format", "json"]
+        with tempfile.TemporaryFile("w+") as out:
+            with own_group(CLI_DEADLINE, command, stdin=subprocess.DEVNULL, stdout=out, cwd="/tmp") as agy:
+                status = agy.wait()
+            out.seek(0)
+            output = out.read()
+        if status == -signal.SIGKILL:
+            account["error"] = "agy /quota did not finish before its deadline"
+            return account
+        answer = json.loads(output)
+        data = (answer.get("command") or {}).get("data")
+        if answer.get("status", "SUCCESS") != "SUCCESS" or not data:
+            account["error"] = failed
+            return account
+        found = []
+        for group in data["groups"]:
+            for bucket in group["buckets"]:
+                if bucket.get("remaining_fraction") is None:
+                    continue
+                window = bucket.get("window") or ""
+                prefix, dash, _ = (bucket.get("id") or "").partition("-")
+                label = GEMINI_WINDOWS.get(window, window or bucket.get("id") or "?")
+                if window and dash and prefix != "gemini":
+                    label = f"{prefix} {label}"
+                used = (1 - number(bucket["remaining_fraction"])) * 100
+                resets_at = timestamp(bucket.get("reset_time"))
+                # An untouched window reports the epoch: no reset to show.
+                if resets_at is not None and resets_at <= 0:
+                    resets_at = None
+                found.append({"label": label, "used_percent": used, "resets_at": resets_at})
+        account["windows"] = found
+    except ValueError:
+        account["error"] = failed
+    except (OSError, KeyError, AttributeError, TypeError) as e:
+        account["error"] = f"{type(e).__name__}: {e}"
+    return account
+
+
 def until(resets_at):
     if resets_at is None:
         return ""
@@ -387,7 +447,7 @@ def render(found, as_json):
 
 def collect():
     found = [claude_report(name, path) for name, path in claude_dirs()]
-    found += [codex_report(), openai_api_report()]
+    found += [codex_report(), openai_api_report(), gemini_report()]
     return [a for a in found if a]
 
 

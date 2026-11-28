@@ -1,4 +1,11 @@
 {
+  "pluginConfigs": {
+    "agents-md@builtin": {
+      "options": {
+        "instructionFiles": "claude-md-and-agents-md"
+      }
+    }
+  },
   "model": "opus",
   "permissions": {
     "allow": [

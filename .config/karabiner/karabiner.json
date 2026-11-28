@@ -231,6 +231,10 @@
                 {
                     "from": { "key_code": "f3" },
                     "to": [{ "key_code": "f3" }]
+                },
+                {
+                    "from": { "key_code": "f4" },
+                    "to": [{ "key_code": "f4" }]
                 }
             ],
             "name": "ISO",

@@ -41,9 +41,9 @@ not over; 8, because a weekly window (it starts 7 days before its reset) usually
 touches at most 8 dates. It shows every saved week of the window, not only the
 current one; a day on which one week ends and the next starts adds up the two. A
 chart is one row of bars, one of numbers and one of dates. The row of bars holds
-0% to 200% of an even day's use, 1/7 of the week, so the horizontal line, in its
-middle, is 100%; a day over 200% fills the row. The number under
-a bar is its percentage: green up to 100%, yellow up to 200%, red past that. The
+0% to 200% of an even day's use, 1/7 of the week, so the dashed line in its middle
+is 100%; a bar under it leaves it visible, and a day over 200% fills the row. The
+number under a bar is its percentage: green up to 100%, yellow up to 200%, red past that. The
 providers report only the week's total, so the store keeps, for 3 weeks, the
 runs of equal readings, and a day is how far its totals rose above the highest
 one before it: use after a day's last reading counts to the next day read, and a
@@ -637,13 +637,23 @@ def day_chart(week, dates, now):
         (date.fromtimestamp(reset - 7 * DAY), date.fromtimestamp(min(now, reset - 1)))
         for reset in week["week_resets"]
     ]
+    def line(text):  # the 100% line where no bar stands: dashed and grey
+        return colored(text.replace(" ", "╌"), 90)
+
     bars = []
     for day in dates:
         # The row is two even days' shares of the week high, so the line is one; any use shows.
         points = known[day]["points"] if day in known else 0
         fill = min(math.ceil(points * 7 / 200 * 8 - 1e-9), 8)
-        text = colored(EIGHTHS[fill] * 4, day_color(points)) if fill else "────"
-        bars.append("──" + text + "─")
+        glyph, color = EIGHTHS[fill], day_color(points)
+        if not fill:
+            text = line("    ")
+        elif fill < 4 and sys.stdout.isatty():
+            # A bar under the line leaves it visible: struck through in every other cell, in the bar's colour.
+            text = (colored(glyph, f"{color};9") + colored(glyph, color)) * 2
+        else:
+            text = colored(glyph * 4, color)
+        bars.append(line("  ") + text + line(" "))
     lines = ["".join(bars)]
     texts = []
     for day in dates:

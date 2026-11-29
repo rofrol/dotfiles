@@ -31,14 +31,14 @@ uses the Codex CLI's own login ($CODEX_HOME, else ~/.codex).
 gemini: the quota of the Google account agy is logged in to, asked with
 `agy -p /quota`. Its "3p" windows are the Claude and GPT models agy offers.
 
-The day columns ("Su 22") are the last 8 local calendar days, today the last
-and not over; 8, because a weekly window (it starts 7 days before its reset)
-usually touches at most 8 dates. Each weekly window but "fable week" has a bar
-chart there, under its account's rows and named left of it, over every saved
-week of it, not only the current one; a day on which one week ends and the next
-starts adds up the two. A chart is one row of bars and one of numbers. The row
-holds 0% to 200% of an even day's use, 1/7 of the week, so the horizontal line,
-in its middle, is 100%; a day over 200% fills the row. The number under
+Each weekly window but "fable week" has a bar chart under its account's rows. Its
+columns are the last 8 local calendar days, dated below it, today the last and
+not over; 8, because a weekly window (it starts 7 days before its reset) usually
+touches at most 8 dates. It shows every saved week of the window, not only the
+current one; a day on which one week ends and the next starts adds up the two. A
+chart is one row of bars, one of numbers and one of dates. The row of bars holds
+0% to 200% of an even day's use, 1/7 of the week, so the horizontal line, in its
+middle, is 100%; a day over 200% fills the row. The number under
 a bar is its percentage: green up to 100%, yellow up to 200%, red past that. The
 providers report only the week's total, so the store keeps, for 3 weeks, the
 runs of equal readings, and a day is how far its totals rose above the highest
@@ -622,9 +622,9 @@ def colored(text, color):
 
 
 def day_chart(week, dates, now):
-    """The lines of one weekly window's chart under the DATES columns; none without a history.
+    """The lines of one weekly window's chart, a column for each of DATES; none without a history.
 
-    A row of bars with the 100% line through it, and the numbers.
+    A row of bars with the 100% line through it, the numbers and the dates.
     """
     days = week.get("days")
     if days is None:
@@ -653,7 +653,13 @@ def day_chart(week, dates, now):
         padding = " " * (DAY_WIDTH - len(text))
         texts.append(padding + colored(text, day_color(cell["points"])))
     lines.append("".join(texts))
+    lines.append("".join(f"{f'{day:%a}'[:2]} {day:%d}".rjust(DAY_WIDTH - 1) + " " for day in dates))
     return lines
+
+
+def charted(window):
+    """Whether a window gets a chart: it has a history and is not "fable week"."""
+    return "days" in window and window["label"] != "fable week"
 
 
 def until(resets_at):
@@ -689,11 +695,11 @@ def render(found, as_json, now):
     if as_json:
         return json.dumps(found, indent=2)
     name_width = max([len("account"), *(len(a["name"]) for a in found)])
-    label_width = max([len("balance"), *(len(w["label"]) for a in found for w in a["windows"])])
+    # A chart's name, its window's with " 100%", stands in the window column too.
+    label_width = max([len("week 100%"), *(len(w["label"]) + (5 if charted(w) else 0) for a in found for w in a["windows"])])
     today = date.fromtimestamp(now)
     dates = [today - timedelta(days=back) for back in reversed(range(DAY_COLUMNS))]
-    day_heads = "".join(f"{f'{day:%a}'[:2]} {day:%d}".rjust(DAY_WIDTH - 1) + " " for day in dates)
-    header = f"{'account':<{name_width}}  {'window':<{label_width}}  {'used':<27}  {'resets in':>9}  {'at':<15}  {day_heads}  login"
+    header = f"{'account':<{name_width}}  {'window':<{label_width}}  {'used':<27}  {'resets in':>9}  {'at':<15}  login"
     logins = [len(a[key]) for a in found for key in ("plan", "email")]
     rule = "─" * (len(header) + max(0, max(logins) - len("login")))
     lines = [header]
@@ -710,25 +716,25 @@ def render(found, as_json, now):
         for w in account["windows"]:
             percent = w["used_percent"]
             rows.append((w["label"], f"{bar(percent)} {percent:5.1f}%  {until(w['resets_at']):<26}"))
-            chart = [] if w["label"] == "fable week" else day_chart(w, dates, now)
-            if chart and charts:
-                charts.append(("", ""))  # a chart's numbers must not touch the next one's bars
-            for i, line in enumerate(chart):
-                title = f"{w['label']} 100% " if i == 0 else ""  # beside the line
-                charts.append(("", f"{title:>57}{line}"))
+            if charted(w):
+                charts.append(("", ""))  # a chart's bars must not touch what is above them
+                for i, line in enumerate(day_chart(w, dates, now)):
+                    charts.append((f"{w['label']} 100%" if i == 0 else "", line))  # named beside the line
         for money in account["balances"]:
             rows.append(("balance", f"{money['amount']:.2f} {money['currency']}"))
         lines.append(rule)
         # The plan, the email and the reading's age go down the last column, beside the account's rows.
         read = f"read {age(account['read_at'])}" if account.get("read_at") else "never read"
         details = [text for text in (account["plan"], account["email"], read) if text]
+        if charts and len(details) > len(rows):
+            del charts[0]  # a row that only the details fill already stands above the first chart
         if details:
             rows += [("", "")] * (len(details) - len(rows))
             for i, text in enumerate(details):
-                # Padded to the columns before it: used (27), resets in and at (26), the days.
+                # Padded to the columns before it: used (27), resets in and at (26), 55 with the gaps.
                 # A colour's escape codes take no room on the screen.
                 shown = re.sub(r"\033\[[0-9;]*m", "", rows[i][1])
-                rows[i] = (rows[i][0], rows[i][1] + " " * max(0, 57 + DAY_WIDTH * DAY_COLUMNS - len(shown)) + f"  {text}")
+                rows[i] = (rows[i][0], rows[i][1] + " " * max(0, 55 - len(shown)) + f"  {text}")
         rows += charts
         for i, (label, rest) in enumerate(rows):
             name = account["name"] if i == 0 else ""

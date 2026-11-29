@@ -1,6 +1,5 @@
 ## Next, in order
 
-pac7ub Remove the uncommitted-notes hook
 tonxj2 Return pi-web-search to npm once a release contains the search thinking level (ttttmr/pi-web-search#40, opened 2026-10-06).
 5yvhac wh-speakers-diarize: detect the language automatically (the user, 2026-10-12, via todo-rormpc-tools: "it needs to be added to ~/scripts/wh-speakers-diarize").
 her4l3 Movies: run `mkv-audio-roles` on A_NEW_HOPE.mkv and A_NEW_HOPE_HEVC.mkv once the running hevc-encode of it ends

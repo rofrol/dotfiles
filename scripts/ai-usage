@@ -33,10 +33,11 @@ gemini: the quota of the Google account agy is logged in to, asked with
 
 The day columns ("Su 22") are the last 8 local calendar days, today the last
 and not over; 8, because a weekly window (it starts 7 days before its reset)
-usually touches at most 8 dates. Each weekly window has a bar chart there, over
-every saved week of it, not only the current one; a day on which one week ends
-and the next starts adds up the two. The horizontal line is 100%: an even day's
-use, 1/7 of the week. A row of the chart is 100%, so a bar through the line used
+usually touches at most 8 dates. Each weekly window has a bar chart there, under
+its account's rows and named left of its line, over every saved week of it, not
+only the current one; a day on which one week ends and the next starts adds up
+the two. The horizontal line is
+100%: an even day's use, 1/7 of the week. A row of the chart is 100%, so a bar through the line used
 more than that; the chart grows upwards to hold its highest day. The number under
 a bar is its percentage: green up to 100%, yellow up to 200%, red past that. The
 providers report only the week's total, so the store keeps, for 3 weeks, the
@@ -708,6 +709,7 @@ def render(found, as_json, now):
     lines = [header]
     for account in found:
         rows = []  # (window, the rest of the row)
+        charts = []  # the same, under all the account's rows, so these stay together
         if account["error"]:
             error = account["error"]
             if (account.get("not_before") or 0) > time.time():
@@ -717,10 +719,12 @@ def render(found, as_json, now):
             rows.append(("", "no limits reported"))
         for w in account["windows"]:
             percent = w["used_percent"]
-            # The chart's first line stands beside the window's numbers, the others under it.
-            first, *others = day_chart(w, dates, now) or [""]
-            rows.append((w["label"], f"{bar(percent)} {percent:5.1f}%  {until(w['resets_at']):<26}  {first}"))
-            rows += [("", " " * 57 + line) for line in others]
+            rows.append((w["label"], f"{bar(percent)} {percent:5.1f}%  {until(w['resets_at']):<26}"))
+            chart = day_chart(w, dates, now)
+            for i, line in enumerate(chart):
+                # The window's name ends at its chart's 100% line, the third line from the bottom.
+                title = f"{w['label']} 100% " if i == len(chart) - 3 else ""
+                charts.append(("", f"{title:>57}{line}"))
         for money in account["balances"]:
             rows.append(("balance", f"{money['amount']:.2f} {money['currency']}"))
         lines.append(rule)
@@ -734,6 +738,7 @@ def render(found, as_json, now):
                 # A colour's escape codes take no room on the screen.
                 shown = re.sub(r"\033\[[0-9;]*m", "", rows[i][1])
                 rows[i] = (rows[i][0], rows[i][1] + " " * max(0, 57 + DAY_WIDTH * DAY_COLUMNS - len(shown)) + f"  {text}")
+        rows += charts
         for i, (label, rest) in enumerate(rows):
             name = account["name"] if i == 0 else ""
             lines.append(f"{name:<{name_width}}  {label:<{label_width}}  {rest}".rstrip())

@@ -33,19 +33,21 @@ gemini: the quota of the Google account agy is logged in to, asked with
 
 The day columns ("Su 22") are the last 8 local calendar days, today the last
 and not over; 8, because a weekly window (it starts 7 days before its reset)
-usually touches at most 8 dates. The columns show every saved week of a window,
-not only the current one; a day on which one week ends and the next starts adds
-up the two. A cell is what that day
-used of the window, in percentage points of the week (pp): green up to an even
-day's 1/7 of it, yellow up to 2/7, red past that. The providers report only the
-week's total, so the store keeps, for 3 weeks, the runs of equal readings, and
-a day is how far its totals rose above the highest one before it: use after a
-day's last reading counts to the next day read, and a total the provider
-lowered is not counted until it is passed again. "*" marks a cell that also
-holds earlier days nothing is known of. "·" is a day with nothing known; a day
-outside every saved week and the current one is empty. The first and last day of
-a window are only partly in it. A reading with no reset time is not saved, and
-nothing is kept for a claude account whose email cannot be read.
+usually touches at most 8 dates. Each weekly window has a bar chart there, over
+every saved week of it, not only the current one; a day on which one week ends
+and the next starts adds up the two. The horizontal line is 100%: an even day's
+use, 1/7 of the week. A row of the chart is 100%, so a bar through the line used
+more than that; the chart grows upwards to hold its highest day. The number under
+a bar is its percentage: green up to 100%, yellow up to 200%, red past that. The
+providers report only the week's total, so the store keeps, for 3 weeks, the
+runs of equal readings, and a day is how far its totals rose above the highest
+one before it: use after a day's last reading counts to the next day read, and a
+total the provider lowered is not counted until it is passed again. "*" marks a
+day that also holds earlier days nothing is known of. "·" is a day with nothing
+known; a day outside every saved week and the current one is empty. The first and
+last day of a window are only partly in it. A reading with no reset time is not
+saved, and nothing is kept for a claude account whose email cannot be read.
+--json gives a day's use in percentage points of the week.
 
 The sources are the ones AgentDeck's ad-usage reads.
 """
@@ -83,7 +85,8 @@ STATE = Path.home() / ".local/state/ai-usage"
 DAY = 24 * 60 * 60
 KEEP = 21 * DAY
 DAY_COLUMNS = 8  # the dates a week usually touches
-DAY_WIDTH = 7  # "100pp*" and a space before it
+DAY_WIDTH = 7  # "700%*" and a space before it
+EIGHTHS = " ▁▂▃▄▅▆▇█"
 SERVICE_INTERVAL = 600  # delay: external polling (provider usage APIs), the StartInterval of the launchd agent
 GEMINI_WINDOWS = {"weekly": "week", "daily": "day", "five_hour": "5h"}
 HOME = Path.home()
@@ -613,16 +616,41 @@ def day_color(points):
     return 31 if points > 200 / 7 else 33 if points > 100 / 7 else 32
 
 
-def day_columns(week, dates, now):
-    """The cells of one weekly window under the DATES columns; blank without a history."""
+def colored(text, color):
+    return f"\033[{color}m{text}\033[0m" if sys.stdout.isatty() else text
+
+
+def day_chart(week, dates, now):
+    """The lines of one weekly window's chart under the DATES columns; none without a history.
+
+    From the top: the rows over 100%, the 100% line, the row up to it and the numbers.
+    """
     days = week.get("days")
     if days is None:
-        return " " * (DAY_WIDTH * len(dates))
+        return []
     known = {date.fromisoformat(cell["date"]): cell for cell in days}
     spans = [
         (date.fromtimestamp(reset - 7 * DAY), date.fromtimestamp(min(now, reset - 1)))
         for reset in week["week_resets"]
     ]
+    # Each shown day's height in eighths of a row; a row is a seventh of the week, and any use shows.
+    heights = {day: math.ceil(known[day]["points"] * 7 / 100 * 8 - 1e-9) for day in dates if day in known}
+    rows = max([2, *(math.ceil(h / 8) for h in heights.values())])  # at least one row over the line
+    lines = []
+    for row in reversed(range(rows)):
+        if row == 0:  # the line goes between the first row and the ones over it
+            parts = []
+            for day in dates:
+                over = heights.get(day, 0) > 8
+                bar = colored("████", day_color(known[day]["points"])) if over else "────"
+                parts.append("──" + bar + "─")
+            lines.append("".join(parts))
+        parts = []
+        for day in dates:
+            fill = min(max(heights.get(day, 0) - 8 * row, 0), 8)
+            text = EIGHTHS[fill] * 4
+            parts.append("  " + (colored(text, day_color(known[day]["points"])) if fill else text) + " ")
+        lines.append("".join(parts))
     texts = []
     for day in dates:
         cell = known.get(day)
@@ -630,13 +658,11 @@ def day_columns(week, dates, now):
             inside = any(first <= day <= last for first, last in spans)
             texts.append(f"{'· ' if inside else '':>{DAY_WIDTH}}")
             continue
-        points, earlier = cell["points"], cell["includes_earlier"]
-        text = f"{round(points)}pp" + ("*" if earlier else " ")
+        text = f"{round(cell['points'] * 7)}%" + ("*" if cell["includes_earlier"] else " ")
         padding = " " * (DAY_WIDTH - len(text))
-        if sys.stdout.isatty():
-            text = f"\033[{day_color(points)}m{text}\033[0m"
-        texts.append(padding + text)
-    return "".join(texts)
+        texts.append(padding + colored(text, day_color(cell["points"])))
+    lines.append("".join(texts))
+    return lines
 
 
 def until(resets_at):
@@ -691,7 +717,10 @@ def render(found, as_json, now):
             rows.append(("", "no limits reported"))
         for w in account["windows"]:
             percent = w["used_percent"]
-            rows.append((w["label"], f"{bar(percent)} {percent:5.1f}%  {until(w['resets_at']):<26}  {day_columns(w, dates, now)}"))
+            # The chart's first line stands beside the window's numbers, the others under it.
+            first, *others = day_chart(w, dates, now) or [""]
+            rows.append((w["label"], f"{bar(percent)} {percent:5.1f}%  {until(w['resets_at']):<26}  {first}"))
+            rows += [("", " " * 57 + line) for line in others]
         for money in account["balances"]:
             rows.append(("balance", f"{money['amount']:.2f} {money['currency']}"))
         lines.append(rule)

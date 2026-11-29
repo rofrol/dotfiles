@@ -33,7 +33,8 @@ gemini: the quota of the Google account agy is logged in to, asked with
 
 An account is one line: AN1, AN2 (claude), OA (codex) or GO (gemini), and how much
 of each window is used: 5h, 7d, f7d ("fable week"; likewise for other models),
-3p5h, 3p7d.
+3p5h, 3p7d. In brackets is the time to the window's reset, where one is reported;
+f7d has none, as it resets with 7d.
 
 Each weekly window but "fable week" has a bar chart under its account's line. Its
 columns are the last 8 local calendar days, dated below it, today the last and
@@ -742,11 +743,26 @@ def short_label(label):
     return label.replace(" ", "")
 
 
-def share(window):
-    """A window's name and how much of it is used."""
+def time_left(seconds):
+    """5d4h, 1h02m or 57m; "passed" for a reset that is due."""
+    if seconds <= 0:
+        return "passed"
+    days, minutes = divmod(int(seconds) // 60, 24 * 60)
+    hours, minutes = divmod(minutes, 60)
+    if days:
+        return f"{days}d{hours}h"
+    return f"{hours}h{minutes:02}m" if hours else f"{minutes}m"
+
+
+def share(window, now):
+    """A window's name, how much of it is used and in how long it resets."""
     percent = window["used_percent"]
     color = 31 if percent >= 90 else 33 if percent >= 70 else 32
-    return short_label(window["label"]) + colored(f"{percent:.0f}%", color)
+    text = short_label(window["label"]) + colored(f"{percent:.0f}%", color)
+    # "fable week" resets with the week, which says when.
+    if window["resets_at"] is None or window["label"] == "fable week":
+        return text
+    return f"{text}({time_left(window['resets_at'] - now)})"
 
 
 def age(at):
@@ -765,7 +781,7 @@ def render(found, as_json, now):
     width = max([0, *map(len, names)])
     lines = []
     for name, account in zip(names, found):
-        parts = [share(w) for w in account["windows"]]
+        parts = [share(w, now) for w in account["windows"]]
         parts += [f"{money['amount']:.2f} {money['currency']}" for money in account["balances"]]
         if not parts and not account["error"]:
             parts.append("no limits reported")

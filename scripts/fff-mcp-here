@@ -1,9 +1,20 @@
 #!/bin/sh
 # The fff MCP server for the agents: fff-mcp on the working directory, except
-# in HOME, which fff-mcp refuses to index: there it indexes ~/scripts. Indexing
-# all of HOME (--enable-home-scan) would take in private files too, as without a
-# .git there fff does not read ~/.ignore.
+# in HOME, which fff-mcp refuses to index. There it indexes the directory that
+# ${XDG_CONFIG_HOME:-~/.config}/fff/home-base names on its one line (a relative
+# path is taken from HOME); agent-kit's search hook is to read the same file, so
+# the path is written only there. With no file, fff-mcp starts as it is.
+# Indexing all of HOME (--enable-home-scan) would take in private files too, as
+# without a .git there fff does not read ~/.ignore.
 # Registered at Claude Code's user scope for both accounts (see claude2-setup).
 set -eu
-[ "$(pwd -P)" != "$(cd "$HOME" && pwd -P)" ] || set -- "$HOME/scripts" "$@"
+conf=${XDG_CONFIG_HOME:-$HOME/.config}/fff/home-base
+if [ "$(pwd -P)" = "$(cd "$HOME" && pwd -P)" ] && [ -f "$conf" ]; then
+	base=
+	read -r base <"$conf" || [ -n "$base" ]
+	case $base in
+	/*) set -- "$base" "$@" ;;
+	?*) set -- "$HOME/$base" "$@" ;;
+	esac
+fi
 exec fff-mcp "$@"

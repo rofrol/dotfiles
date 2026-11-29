@@ -199,6 +199,10 @@ __pycache__/
 /.config/agents/*
 !/.config/agents/personal.md
 
+!/.config/fff/
+/.config/fff/*
+!/.config/fff/home-base
+
 !/.config/bat/
 /.config/bat/*
 !/.config/bat/config

@@ -34,6 +34,9 @@ __pycache__/
 !/.config/elinks
 !/.config/npm
 !/.config/readline
+!/.config/grand-takedown/
+/.config/grand-takedown/*
+!/.config/grand-takedown/settings
 # herdr: only config (skip logs, sockets, session state)
 !/.config/herdr/
 /.config/herdr/*

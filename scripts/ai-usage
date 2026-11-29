@@ -12,10 +12,10 @@ Usage: ai-usage [--json] [-n SECONDS] [--live]
 error when it changes or ends. The launchd agent dev.frolow.ai-usage runs it every 10
 minutes (~/Library/LaunchAgents/dev.frolow.ai-usage.plist, its log in
 ~/Library/Logs/ai-usage.log). Otherwise ai-usage only shows what is saved, with
-the age of each account's reading; --live asks the providers first. With -n the
-table is shown again every SECONDS until Ctrl+C (with --live, fetched again
+the age of an account's reading once it is over 20 minutes old; --live asks the providers first. With -n the
+screen is shown again every SECONDS until Ctrl+C (with --live, fetched again
 too). An account whose API answered with Retry-After is not asked before then.
-An account once saved stays in the table, with an error when it cannot be read.
+An account once saved stays shown, with an error when it cannot be read.
 Everything is saved in ~/.local/state/ai-usage/store.json.
 
 claude: an account is a Claude Code config directory: ~/.claude (claude1) and
@@ -31,7 +31,11 @@ uses the Codex CLI's own login ($CODEX_HOME, else ~/.codex).
 gemini: the quota of the Google account agy is logged in to, asked with
 `agy -p /quota`. Its "3p" windows are the Claude and GPT models agy offers.
 
-Each weekly window but "fable week" has a bar chart under its account's rows. Its
+An account is one line: AN1, AN2 (claude), OA (codex) or GO (gemini), and how much
+of each window is used: 5h, 7d, f7d ("fable week"; likewise for other models),
+3p5h, 3p7d.
+
+Each weekly window but "fable week" has a bar chart under its account's line. Its
 columns are the last 8 local calendar days, dated below it, today the last and
 not over; 8, because a weekly window (it starts 7 days before its reset) usually
 touches at most 8 dates. It shows every saved week of the window, not only the
@@ -60,7 +64,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -662,26 +665,28 @@ def charted(window):
     return "days" in window and window["label"] != "fable week"
 
 
-def until(resets_at):
-    if resets_at is None:
-        return ""
-    if resets_at <= time.time():
-        return f"{'passed':>9}  {datetime.fromtimestamp(resets_at).astimezone():%a %d.%m %H:%M}"
-    minutes = max(0, int(resets_at - time.time()) // 60)
-    days, minutes = divmod(minutes, 24 * 60)
-    hours, minutes = divmod(minutes, 60)
-    left = f"{days}d {hours}h" if days else f"{hours}h {minutes:02}m"
-    when = datetime.fromtimestamp(resets_at).astimezone()
-    return f"{left:>9}  {when:%a %d.%m %H:%M}"
+def short_name(name):
+    """AN1, OA, GO: the provider, and a claude account's number or suffix."""
+    if name.startswith("claude"):
+        return "AN" + name.removeprefix("claude")
+    return {"codex": "OA", "gemini": "GO"}.get(name, name)
 
 
-def bar(percent, width=20):
-    filled = round(min(max(percent, 0), 100) / 100 * width)
-    text = "█" * filled + "░" * (width - filled)
-    if not sys.stdout.isatty():
-        return text
+def short_label(label):
+    """5h, 7d, f7d (fable week), 3p5h."""
+    if label == "week":
+        return "7d"
+    if label.endswith(" week"):
+        model = label.removesuffix(" week")
+        return ("3p" if model == "3p" else model[0]) + "7d"
+    return label.replace(" ", "")
+
+
+def share(window):
+    """A window's name and how much of it is used."""
+    percent = window["used_percent"]
     color = 31 if percent >= 90 else 33 if percent >= 70 else 32
-    return f"\033[{color}m{text}\033[0m"
+    return short_label(window["label"]) + colored(f"{percent:.0f}%", color)
 
 
 def age(at):
@@ -694,51 +699,33 @@ def age(at):
 def render(found, as_json, now):
     if as_json:
         return json.dumps(found, indent=2)
-    name_width = max([len("account"), *(len(a["name"]) for a in found)])
-    # A chart's name, its window's with " 100%", stands in the window column too.
-    label_width = max([len("week 100%"), *(len(w["label"]) + (5 if charted(w) else 0) for a in found for w in a["windows"])])
     today = date.fromtimestamp(now)
     dates = [today - timedelta(days=back) for back in reversed(range(DAY_COLUMNS))]
-    header = f"{'account':<{name_width}}  {'window':<{label_width}}  {'used':<27}  {'resets in':>9}  {'at':<15}  login"
-    logins = [len(a[key]) for a in found for key in ("plan", "email")]
-    rule = "─" * (len(header) + max(0, max(logins) - len("login")))
-    lines = [header]
-    for account in found:
-        rows = []  # (window, the rest of the row)
-        charts = []  # the same, under all the account's rows, so these stay together
+    names = [short_name(a["name"]) for a in found]
+    width = max([0, *map(len, names)])
+    lines = []
+    for name, account in zip(names, found):
+        parts = [share(w) for w in account["windows"]]
+        parts += [f"{money['amount']:.2f} {money['currency']}" for money in account["balances"]]
+        if not parts and not account["error"]:
+            parts.append("no limits reported")
+        # An old reading says so: the service has not read the account for two rounds.
+        if not account.get("read_at"):
+            parts.append("never read")
+        elif now - account["read_at"] > 2 * SERVICE_INTERVAL:
+            parts.append(f"read {age(account['read_at'])}")
+        lines.append(" ".join([f"{name:<{width}}", *parts]))
         if account["error"]:
             error = account["error"]
-            if (account.get("not_before") or 0) > time.time():
+            if (account.get("not_before") or 0) > now:
                 error += f"; not asked before {datetime.fromtimestamp(account['not_before']):%a %d.%m %H:%M:%S}"
-            rows.append(("error", error))
-        elif not (account["windows"] or account["balances"]):
-            rows.append(("", "no limits reported"))
+            lines.append(f"{'':<{width}} error: {error}")
         for w in account["windows"]:
-            percent = w["used_percent"]
-            rows.append((w["label"], f"{bar(percent)} {percent:5.1f}%  {until(w['resets_at']):<26}"))
             if charted(w):
-                charts.append(("", ""))  # a chart's bars must not touch what is above them
+                # A chart of another window than the week's is named left of its bars.
+                tag = "" if w["label"] == "week" else short_label(w["label"])
                 for i, line in enumerate(day_chart(w, dates, now)):
-                    charts.append((f"{w['label']} 100%" if i == 0 else "", line))  # named beside the line
-        for money in account["balances"]:
-            rows.append(("balance", f"{money['amount']:.2f} {money['currency']}"))
-        lines.append(rule)
-        # The plan, the email and the reading's age go down the last column, beside the account's rows.
-        read = f"read {age(account['read_at'])}" if account.get("read_at") else "never read"
-        details = [text for text in (account["plan"], account["email"], read) if text]
-        if charts and len(details) > len(rows):
-            del charts[0]  # a row that only the details fill already stands above the first chart
-        if details:
-            rows += [("", "")] * (len(details) - len(rows))
-            for i, text in enumerate(details):
-                # Padded to the columns before it: used (27), resets in and at (26), 55 with the gaps.
-                # A colour's escape codes take no room on the screen.
-                shown = re.sub(r"\033\[[0-9;]*m", "", rows[i][1])
-                rows[i] = (rows[i][0], rows[i][1] + " " * max(0, 55 - len(shown)) + f"  {text}")
-        rows += charts
-        for i, (label, rest) in enumerate(rows):
-            name = account["name"] if i == 0 else ""
-            lines.append(f"{name:<{name_width}}  {label:<{label_width}}  {rest}".rstrip())
+                    lines.append(f"{tag if i == 0 else '':<{width}} {line}".rstrip())
     return "\n".join(lines)
 
 

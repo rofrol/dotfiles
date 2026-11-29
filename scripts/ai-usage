@@ -33,9 +33,9 @@ gemini: the quota of the Google account agy is logged in to, asked with
 
 The day columns ("Su 22") are the last 8 local calendar days, today the last
 and not over; 8, because a weekly window (it starts 7 days before its reset)
-usually touches at most 8 dates. A date before the first column is not shown:
-the early days of a window that is over, or, on the last day of a week with a
-daylight saving change that touches 9 dates, its first. A cell is what that day
+usually touches at most 8 dates. The columns show every saved week of a window,
+not only the current one; a day on which one week ends and the next starts adds
+up the two. A cell is what that day
 used of the window, in percentage points of the week (pp): green up to an even
 day's 1/7 of it, yellow up to 2/7, red past that. The providers report only the
 week's total, so the store keeps, for 3 weeks, the runs of equal readings, and
@@ -43,9 +43,9 @@ a day is how far its totals rose above the highest one before it: use after a
 day's last reading counts to the next day read, and a total the provider
 lowered is not counted until it is passed again. "*" marks a cell that also
 holds earlier days nothing is known of. "·" is a day with nothing known; a day
-outside the window is empty. The first and last day of a window are only partly
-in it. A weekly row with no reset time has no cells, and nothing is kept for a
-claude account whose email cannot be read.
+outside every saved week and the current one is empty. The first and last day of
+a window are only partly in it. A reading with no reset time is not saved, and
+nothing is kept for a claude account whose email cannot be read.
 
 The sources are the ones AgentDeck's ad-usage reads.
 """
@@ -490,6 +490,18 @@ def day_cells(week, now):
     return cells
 
 
+def week_days(weeks, now):
+    """The day cells of several weeks in date order; a date two weeks share adds up."""
+    found = {}
+    for week in weeks:
+        for cell in day_cells(week, now):
+            same = found.setdefault(cell["date"], cell)
+            if same is not cell:
+                same["points"] += cell["points"]
+                same["includes_earlier"] |= cell["includes_earlier"]
+    return [found[day] for day in sorted(found)]
+
+
 def load_store():
     """The saved state; an empty one when nothing was saved yet."""
     path = STATE / "store.json"
@@ -576,16 +588,23 @@ def collect(log=lambda name, change: None):
 
 
 def accounts(store, now):
-    """The saved accounts, claude's first, each weekly window with its "days"."""
+    """The saved accounts, claude's first.
+
+    A weekly window with a history gets its "days" and the "week_resets" of the weeks they cover.
+    """
     found = sorted(store["accounts"].values(), key=lambda a: ({"codex": 1, "gemini": 2}.get(a["name"], 0), a["name"]))
     for account in found:
         for w in account["windows"]:
             key = history_key(account, w["label"])
-            if not key or w["resets_at"] is None:
+            weeks = store["history"].get(key) if key else None
+            if not weeks:
                 continue
-            week = week_of(store["history"].get(key, []), w["resets_at"])
-            if week:
-                w["days"] = day_cells(week, now)
+            w["days"] = week_days(weeks, now)
+            resets = [week["resets_at"] for week in weeks]
+            # The current week counts even before its first saved reading.
+            if w["resets_at"] is not None and not week_of(weeks, w["resets_at"]):
+                resets.append(w["resets_at"])
+            w["week_resets"] = resets
     return found
 
 
@@ -595,18 +614,21 @@ def day_color(points):
 
 
 def day_columns(week, dates, now):
-    """The cells of one weekly window under the DATES columns; blank without days."""
+    """The cells of one weekly window under the DATES columns; blank without a history."""
     days = week.get("days")
     if days is None:
         return " " * (DAY_WIDTH * len(dates))
     known = {date.fromisoformat(cell["date"]): cell for cell in days}
-    first = date.fromtimestamp(week["resets_at"] - 7 * DAY)
-    last = date.fromtimestamp(min(now, week["resets_at"] - 1))
+    spans = [
+        (date.fromtimestamp(reset - 7 * DAY), date.fromtimestamp(min(now, reset - 1)))
+        for reset in week["week_resets"]
+    ]
     texts = []
     for day in dates:
         cell = known.get(day)
         if cell is None:
-            texts.append(f"{'· ' if first <= day <= last else '':>{DAY_WIDTH}}")
+            inside = any(first <= day <= last for first, last in spans)
+            texts.append(f"{'· ' if inside else '':>{DAY_WIDTH}}")
             continue
         points, earlier = cell["points"], cell["includes_earlier"]
         text = f"{round(points)}pp" + ("*" if earlier else " ")

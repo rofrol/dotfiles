@@ -37,8 +37,8 @@ The screen is a table with one header: 5h, 7d and the last 8 local calendar days
 by weekday, today the last and not over; 8, because a weekly window (it starts 7
 days before its reset) usually touches at most 8 dates. An account (AN1, AN2:
 claude, OA: codex, GO: gemini) has a row with how much of each window is used,
-followed by the time to its reset where one is reported, and beside it the bars
-of its week. The row below holds the numbers of the bars and, under their column,
+followed by the time to its reset where one is reported, beside it the bars of
+its week, and in the last column, "end", when that week ends. The row below holds the numbers of the bars and, under their column,
 the windows of one model, like 3p5h and 3p7d (agy's Claude and GPT) under 5h and
 7d. "fable week" is left to --json. Balances, errors, windows of other lengths and
 an old reading's age follow on their own rows.
@@ -50,7 +50,7 @@ the two. The row of bars holds
 0% to 200% of an even day's use, 1/7 of the week, so the dashed line in its middle
 is 100%, and a day over 200% fills the row. Ghostty and kitty draw the row as an
 image; elsewhere it is block characters, which cut the line where they stand. The
-number under a bar is its percentage: green up to 100%, yellow up to 200%, red past that. The
+number under a bar is its percentage: green up to 100%, orange up to 200%, red past that. The
 providers report only the week's total, so the store keeps, for 3 weeks, the
 runs of equal readings, and a day is how far its totals rose above the highest
 one before it: use after a day's last reading counts to the next day read, and a
@@ -60,6 +60,15 @@ known; a day outside every saved week and the current one is empty. The first an
 last day of a window are only partly in it. A reading with no reset time is not
 saved, and nothing is kept for a claude account whose email cannot be read.
 --json gives a day's use in percentage points of the week.
+
+"end" is AgentDeck's weekday and local time of a weekly window's end: a green
+"✓" and the reset when the use of the last 6 hours, kept up, lasts to it; a red
+"×" and the moment that rate uses the week up when it does not, or "×" and the
+reset when the week is already used up. Grey and unmarked, it is the reset with
+no rate known (the readings do not reach back 6 to 7 hours, or the last one is
+over 20 minutes old). A model's week has its own on the row that names its chart,
+or beside its value when it has none. The percentages of a window are green
+below 50%, orange from 50% and red from 80%, as AgentDeck's.
 
 The sources are the ones AgentDeck's ad-usage reads.
 """
@@ -101,8 +110,13 @@ DAY = 24 * 60 * 60
 KEEP = 21 * DAY
 DAY_COLUMNS = 8  # the dates a week usually touches
 DAY_WIDTH = 6  # "700%*" and a space before it
-# The chart image's colours: the terminal's red, yellow and green, and a grey for the line.
-RGB = {31: (141, 25, 18), 33: (154, 153, 49), 32: (74, 163, 47), 90: (150, 150, 150)}
+# AgentDeck's colours. Its orange is one of the 256: ANSI yellow is unreadable on light themes.
+RED, GREEN, GREY, ORANGE = "31", "32", "90", "38;5;172"
+# The chart image's colours: the terminal's red and green, the orange, and a grey for the line.
+RGB = {RED: (141, 25, 18), ORANGE: (215, 135, 0), GREEN: (74, 163, 47), GREY: (150, 150, 150)}
+RATE_SPAN = 6 * 3600  # the rate of use is measured over the latest this long, as AgentDeck does
+RATE_GAP = 3600  # from a reading at most this much older than that; else there is no rate
+END_WIDTH = 8  # "✓Th10:00"
 LINE_ALPHA = 90  # of 255: the line lets the terminal's background through, to stay faint
 EIGHTHS = " ▁▂▃▄▅▆▇█"
 SERVICE_INTERVAL = 600  # delay: external polling (provider usage APIs), the StartInterval of the launchd agent
@@ -487,6 +501,36 @@ def history_key(account, label):
     return "/".join((account["name"], account["email"], label))
 
 
+def week_end(window, week, now):
+    """(mark, time) of the end of a weekly WINDOW with the saved readings WEEK (or None),
+    as AgentDeck's: the reset, "✓" when the rate of use lasts to it; "×" and when it
+    does not, or the reset of a week used up; no mark with no rate, or when the last
+    reading is too old to tell.
+    """
+    resets_at = window["resets_at"]
+    if window["used_percent"] >= 100:  # however old: use only rises until the reset
+        return "×", resets_at
+    runs = week["runs"] if week else []
+    if not runs or now - runs[-1]["last_observed"] > 2 * SERVICE_INTERVAL:
+        return "", resets_at
+    latest, used = runs[-1]["last_observed"], runs[-1]["used"]
+    cutoff = latest - RATE_SPAN
+    # The last reading at or before the cutoff; the window's start counts as one, unused.
+    # Use only rises, so a run that spans the cutoff tells the use at the cutoff itself.
+    base, base_used = resets_at - 7 * DAY, 0.0
+    for run in runs:
+        if run["first_observed"] <= cutoff:
+            base, base_used = min(run["last_observed"], cutoff), run["used"]
+    if not RATE_SPAN <= latest - base <= RATE_SPAN + RATE_GAP:
+        return "", resets_at
+    rate = max(used - base_used, 0) / (latest - base)
+    if rate > 0:
+        lock = latest + (100 - used) / rate
+        if lock <= resets_at:
+            return "×", lock
+    return "✓", resets_at
+
+
 def midnight(day):
     """The first instant of a local calendar day."""
     return datetime(day.year, day.month, day.day).timestamp()
@@ -611,7 +655,8 @@ def collect(log=lambda name, change: None):
 def accounts(store, now):
     """The saved accounts, claude's first.
 
-    A weekly window with a history gets its "days" and the "week_resets" of the weeks they cover.
+    A weekly window with a history gets its "days", the "week_resets" of the weeks they cover
+    and, until its reset, its "end".
     """
     found = sorted(store["accounts"].values(), key=lambda a: ({"codex": 1, "gemini": 2}.get(a["name"], 0), a["name"]))
     for account in found:
@@ -626,12 +671,15 @@ def accounts(store, now):
             if w["resets_at"] is not None and not week_of(weeks, w["resets_at"]):
                 resets.append(w["resets_at"])
             w["week_resets"] = resets
+            if w["resets_at"] is not None and w["resets_at"] > now:
+                mark, at = week_end(w, week_of(weeks, w["resets_at"]), now)
+                w["end"] = {"mark": mark, "at": at}
     return found
 
 
 def day_color(points):
     """A day's pace against an even week's day, in AgentDeck's colours."""
-    return 31 if points > 200 / 7 else 33 if points > 100 / 7 else 32
+    return RED if points > 200 / 7 else ORANGE if points > 100 / 7 else GREEN
 
 
 def colored(text, color):
@@ -661,12 +709,12 @@ def bar_image(points, width, height):
 
     def fill(left, right, top, bottom, color):
         for y in range(top, bottom):
-            alpha = LINE_ALPHA if color == 90 else 255
+            alpha = LINE_ALPHA if color == GREY else 255
             pixels[4 * (y * across + left) : 4 * (y * across + right)] = bytes((*RGB[color], alpha)) * (right - left)
 
     thick, dash = max(1, height // 16), max(2, width // 3)
     for left in range(0, across, 2 * dash):
-        fill(left, min(left + dash, across), (height - thick) // 2, (height - thick) // 2 + thick, 90)
+        fill(left, min(left + dash, across), (height - thick) // 2, (height - thick) // 2 + thick, GREY)
     for day, used in enumerate(points):
         if not used:
             continue
@@ -700,14 +748,15 @@ def day_chart(week, dates, now):
     if graphics():
         width, height = cell_pixels()
         columns = len(dates) * DAY_WIDTH
-        bars = image(bar_image(points, width, height), columns * width, height, columns)
+        # The image leaves the cursor in place: move it past, to the "end" column.
+        bars = image(bar_image(points, width, height), columns * width, height, columns) + f"\033[{columns}C"
     else:
         # The same in characters, the line cut where a bar stands.
         drawn = []
         for used in points:
             fill = min(math.ceil((used or 0) * 7 / 200 * 8 - 1e-9), 8)
-            text = colored(EIGHTHS[fill] * 4, day_color(used)) if fill else colored("╌" * 4, 90)
-            drawn.append(colored("╌", 90) + text + colored("╌", 90))
+            text = colored(EIGHTHS[fill] * 4, day_color(used)) if fill else colored("╌" * 4, GREY)
+            drawn.append(colored("╌", GREY) + text + colored("╌", GREY))
         bars = "".join(drawn)
     texts = []
     for day in dates:
@@ -753,12 +802,27 @@ def time_left(seconds):
 def share(window, now, name=""):
     """NAME, how much of a window is used and in how long it resets: the text's width and the text."""
     percent = window["used_percent"]
-    color = 31 if percent >= 90 else 33 if percent >= 70 else 32
+    color = RED if percent >= 80 else ORANGE if percent >= 50 else GREEN
     used = f"{percent:.0f}%"
     left = "" if window["resets_at"] is None else time_left(window["resets_at"] - now)
     if left == "passed":
         left = "(passed)"  # a word against the number would read as part of it
-    return len(name + used + left), name + colored(used, color) + left
+    return len(name + used + left), name + colored(used, color) + colored(left, GREY)
+
+
+def end_text(window, now):
+    """The "end" column of a window: "×We02:22", the mark, weekday and local time; "" when none."""
+    end = window.get("end")
+    if end is None:
+        # A week with no saved history still says when it resets.
+        if not window["label"].endswith("week") or (window["resets_at"] or 0) <= now:
+            return ""
+        mark, at = week_end(window, None, now)
+        end = {"mark": mark, "at": at}
+    # To the nearest minute: a provider stamps the same reset 00:59:59 and 01:00:00 by turns.
+    at = datetime.fromtimestamp((end["at"] + 30) // 60 * 60)
+    text = f"{end['mark'] or ' '}{f'{at:%a}'[:2]}{at:%H:%M}"
+    return colored(text, {"✓": GREEN, "×": RED}.get(end["mark"], GREY))
 
 
 def column(label):
@@ -780,10 +844,13 @@ def chart_dates(now):
 
 
 def account_rows(account, now):
-    """An account's table rows, each ({column: (width, text)}, a chart's line), and its notes."""
+    """An account's table rows, each ({column: (width, text)}, a chart's line, a week's end),
+    and its notes.
+    """
     shown = [w for w in account["windows"] if w["label"] != "fable week"]
     cells = {"5h": [(0, "")], "7d": [(0, "")]}  # the account's own window, then the models'
     notes = []
+    ends = {}  # row: the end of the week shown there
     for w in shown:
         under = column(w["label"])
         short = short_label(w["label"])
@@ -793,9 +860,13 @@ def account_rows(account, now):
             cells[under][0] = share(w, now)
         else:
             cells[under].append(share(w, now, short + " "))
+            if under == "7d" and "days" not in w:
+                ends[len(cells[under]) - 1] = end_text(w, now)
     charts = []
     # The week's chart first, beside the account's own values.
     for w in sorted(shown, key=lambda w: w["label"] != "week"):
+        if w["label"] == "week":
+            ends[0] = end_text(w, now)
         if "days" not in w:
             continue
         if w["label"] != "week":
@@ -804,11 +875,12 @@ def account_rows(account, now):
             start = max(len(charts), len(cells["7d"]))
             charts += [""] * (start - len(charts))
             cells["7d"] += [(0, "")] * (start - len(cells["7d"])) + [(len(name), name)]
+            ends[start] = end_text(w, now)
         charts += day_chart(w, chart_dates(now), now)
     rows = []
     for i in range(max(len(charts), *map(len, cells.values()))):
         row = {key: found[i] if i < len(found) else (0, "") for key, found in cells.items()}
-        rows.append((row, charts[i] if i < len(charts) else ""))
+        rows.append((row, charts[i] if i < len(charts) else "", ends.get(i, "")))
     notes += [f"{money['amount']:.2f} {money['currency']}" for money in account["balances"]]
     if not account["windows"] and not account["balances"] and not account["error"]:
         notes.append("no limits reported")
@@ -832,16 +904,25 @@ def render(found, as_json, now):
     names = [short_name(a["name"]) for a in found]
     first = max([0, *map(len, names)])
     tables = [account_rows(a, now) for a in found]
-    widths = {key: max([len(key), *(row[key][0] for rows, _ in tables for row, _ in rows)]) for key in ("5h", "7d")}
+    widths = {key: max([len(key), *(row[key][0] for rows, _ in tables for row, *_ in rows)]) for key in ("5h", "7d")}
     header = [" " * first, *(f"{key:<{width}}" for key, width in widths.items())]
-    if any(chart for rows, _ in tables for _, chart in rows):
+    charted = any(chart for rows, _ in tables for _, chart, _ in rows)
+    if charted:
         header.append("".join(f"{f'{day:%a}'[:2]:^{DAY_WIDTH}}" for day in chart_dates(now)))
+    if any(end for rows, _ in tables for *_, end in rows):
+        header.append(f"{'end':^{END_WIDTH}}")
     lines = [" ".join(header).rstrip()]
     for name, (rows, notes) in zip(names, tables):
-        for i, (row, chart) in enumerate(rows):
+        for i, (row, chart, end) in enumerate(rows):
             parts = [f"{name if i == 0 else '':<{first}}"]
             parts += [text + " " * (widths[key] - width) for key, (width, text) in row.items()]
-            lines.append(" ".join([*parts, chart]).rstrip())
+            if end:
+                if charted and not chart:
+                    chart = " " * (DAY_COLUMNS * DAY_WIDTH)
+                parts_after = [chart, end] if charted else [end]
+            else:
+                parts_after = [chart]
+            lines.append(" ".join([*parts, *parts_after]).rstrip())
         lines += [f"{'':<{first}} {note}" for note in notes]
     return "\n".join(lines)
 

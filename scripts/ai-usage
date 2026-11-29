@@ -720,6 +720,8 @@ def render(found, as_json, now):
             percent = w["used_percent"]
             rows.append((w["label"], f"{bar(percent)} {percent:5.1f}%  {until(w['resets_at']):<26}"))
             chart = day_chart(w, dates, now)
+            if chart and charts:
+                charts.append(("", ""))  # a chart's numbers must not touch the next one's bars
             for i, line in enumerate(chart):
                 # The window's name ends at its chart's 100% line, the third line from the bottom.
                 title = f"{w['label']} 100% " if i == len(chart) - 3 else ""

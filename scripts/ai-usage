@@ -101,6 +101,7 @@ DAY_COLUMNS = 8  # the dates a week usually touches
 DAY_WIDTH = 6  # "700%*" and a space before it
 # The chart image's colours: the terminal's red, yellow and green, and a grey for the line.
 RGB = {31: (141, 25, 18), 33: (154, 153, 49), 32: (74, 163, 47), 90: (150, 150, 150)}
+LINE_ALPHA = 90  # of 255: the line lets the terminal's background through, to stay faint
 EIGHTHS = " ▁▂▃▄▅▆▇█"
 SERVICE_INTERVAL = 600  # delay: external polling (provider usage APIs), the StartInterval of the launchd agent
 GEMINI_WINDOWS = {"weekly": "week", "daily": "day", "five_hour": "5h"}
@@ -658,7 +659,8 @@ def bar_image(points, width, height):
 
     def fill(left, right, top, bottom, color):
         for y in range(top, bottom):
-            pixels[4 * (y * across + left) : 4 * (y * across + right)] = bytes((*RGB[color], 255)) * (right - left)
+            alpha = LINE_ALPHA if color == 90 else 255
+            pixels[4 * (y * across + left) : 4 * (y * across + right)] = bytes((*RGB[color], alpha)) * (right - left)
 
     thick, dash = max(1, height // 16), max(2, width // 3)
     for left in range(0, across, 2 * dash):

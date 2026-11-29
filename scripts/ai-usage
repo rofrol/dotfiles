@@ -61,6 +61,13 @@ last day of a window are only partly in it. A reading with no reset time is not
 saved, and nothing is kept for a claude account whose email cannot be read.
 --json gives a day's use in percentage points of the week.
 
+In a terminal too narrow for that table, the first of these that fits is shown
+(the last one when none does): "end" moves under the 7d value it belongs to; a
+day of a chart also shrinks from 6 columns to 2, and of the numbers only today's
+is left; the charts go. Notes and the service hint wrap between words, a command
+in backticks staying whole. -n redraws within a second of a change of width. Out
+of a terminal the widest table is printed, unwrapped.
+
 "end" is AgentDeck's weekday and local time of a weekly window's end: a green
 "✓" and the reset when the use of the last 6 hours, kept up, lasts to it; a red
 "×" and the moment that rate uses the week up when it does not, or "×" and the
@@ -81,6 +88,8 @@ import hashlib
 import json
 import math
 import os
+import re
+import select
 import shutil
 import signal
 import struct
@@ -96,6 +105,7 @@ import zlib
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from typing import NamedTuple
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 CODEX_REQUESTS = (
@@ -110,6 +120,7 @@ DAY = 24 * 60 * 60
 KEEP = 21 * DAY
 DAY_COLUMNS = 8  # the dates a week usually touches
 DAY_WIDTH = 6  # "700%*" and a space before it
+NARROW_DAY_WIDTH = 2  # a bar and the line; the weekday's two letters
 # AgentDeck's colours. Its orange is one of the 256: ANSI yellow is unreadable on light themes.
 RED, GREEN, GREY, ORANGE = "31", "32", "90", "38;5;172"
 # The chart image's colours: the terminal's red and green, the orange, and a grey for the line.
@@ -122,6 +133,7 @@ EIGHTHS = " ▁▂▃▄▅▆▇█"
 SERVICE_INTERVAL = 600  # delay: external polling (provider usage APIs), the StartInterval of the launchd agent
 GEMINI_WINDOWS = {"weekly": "week", "daily": "day", "five_hour": "5h"}
 HOME = Path.home()
+ESCAPE = re.compile("\033\\[[0-9;]*m")
 DEFAULT_DIR = HOME / ".claude"
 WINDOWS = {
     "five_hour": "5h",
@@ -699,12 +711,26 @@ def cell_pixels():
     return 10, 20  # a terminal that does not say; the image is scaled to its cells anyway
 
 
-def bar_image(points, width, height):
+class Layout(NamedTuple):
+    day_width: int  # the columns of a chart's day; 0: no charts
+    end_below: bool  # a week's end under its 7d value, not in the "end" column
+
+
+# The widest first.
+LAYOUTS = (
+    Layout(DAY_WIDTH, False),
+    Layout(DAY_WIDTH, True),
+    Layout(NARROW_DAY_WIDTH, True),
+    Layout(0, True),
+)
+
+
+def bar_image(points, width, height, day_width):
     """RGBA rows of the bars of the days' POINTS (None: no bar), a cell being WIDTH by HEIGHT pixels.
 
     The picture is two even days' shares of the week high: the dashed 100% line is in its middle.
     """
-    across = len(points) * DAY_WIDTH * width
+    across = len(points) * day_width * width
     pixels = bytearray(4 * across * height)
 
     def fill(left, right, top, bottom, color):
@@ -719,8 +745,11 @@ def bar_image(points, width, height):
         if not used:
             continue
         tall = min(max(math.ceil(used * 7 / 200 * height - 1e-9), 2), height)  # any use shows
-        left = (day * DAY_WIDTH + 1) * width  # above the day's number
-        fill(left, left + 4 * width, height - tall, height, day_color(used))
+        # A wide day's bar stands above its number; a narrow one leaves a quarter to the line.
+        wide = day_width == DAY_WIDTH
+        left = (day * day_width + wide) * width
+        across_bar = 4 * width if wide else 3 * day_width * width // 4
+        fill(left, left + across_bar, height - tall, height, day_color(used))
     return bytes(pixels)
 
 
@@ -735,9 +764,9 @@ def image(pixels, width, height, columns):
     return "".join(codes)
 
 
-def day_chart(week, dates, now):
+def day_chart(week, dates, now, day_width):
     """The row of bars, the 100% line through it, and the row of numbers of one weekly window's
-    chart, a column for each of DATES.
+    chart, DAY_WIDTH columns for each of DATES; narrow days have the last one's number only.
     """
     known = {date.fromisoformat(cell["date"]): cell for cell in week["days"]}
     spans = [
@@ -747,26 +776,32 @@ def day_chart(week, dates, now):
     points = [known[day]["points"] if day in known else None for day in dates]
     if graphics():
         width, height = cell_pixels()
-        columns = len(dates) * DAY_WIDTH
+        columns = len(dates) * day_width
         # The image leaves the cursor in place: move it past, to the "end" column.
-        bars = image(bar_image(points, width, height), columns * width, height, columns) + f"\033[{columns}C"
+        pixels = bar_image(points, width, height, day_width)
+        bars = image(pixels, columns * width, height, columns) + f"\033[{columns}C"
     else:
         # The same in characters, the line cut where a bar stands.
         drawn = []
+        wide = day_width == DAY_WIDTH
+        before, across = (1, 4) if wide else (0, 1)
         for used in points:
             fill = min(math.ceil((used or 0) * 7 / 200 * 8 - 1e-9), 8)
-            text = colored(EIGHTHS[fill] * 4, day_color(used)) if fill else colored("╌" * 4, GREY)
-            drawn.append(colored("╌", GREY) + text + colored("╌", GREY))
+            text = colored(EIGHTHS[fill] * across, day_color(used)) if fill else colored("╌" * across, GREY)
+            line = [colored("╌" * n, GREY) if n else "" for n in (before, day_width - before - across)]
+            drawn.append(line[0] + text + line[1])
         bars = "".join(drawn)
     texts = []
-    for day in dates:
+    numbered = dates if day_width == DAY_WIDTH else dates[-1:]
+    room = day_width if day_width == DAY_WIDTH else len(dates) * day_width
+    for day in numbered:
         cell = known.get(day)
         if cell is None:
             inside = any(first <= day <= last for first, last in spans)
-            texts.append(f"{'· ' if inside else '':>{DAY_WIDTH}}")
+            texts.append(f"{'· ' if inside else '':>{room}}")
             continue
         text = f"{round(cell['points'] * 7)}%" + ("*" if cell["includes_earlier"] else " ")
-        padding = " " * (DAY_WIDTH - len(text))
+        padding = " " * (room - len(text))
         texts.append(padding + colored(text, day_color(cell["points"])))
     return [bars, "".join(texts)]
 
@@ -843,14 +878,25 @@ def chart_dates(now):
     return [today - timedelta(days=back) for back in reversed(range(DAY_COLUMNS))]
 
 
-def account_rows(account, now):
+def account_rows(account, now, layout):
     """An account's table rows, each ({column: (width, text)}, a chart's line, a week's end),
     and its notes.
     """
     shown = [w for w in account["windows"] if w["label"] != "fable week"]
     cells = {"5h": [(0, "")], "7d": [(0, "")]}  # the account's own window, then the models'
     notes = []
-    ends = {}  # row: the end of the week shown there
+    ends = {}  # row: the end of the week shown there, in the "end" column
+
+    below = {}  # row of a value: the end of its week, to go in a row added under it
+
+    def end_at(row, w):
+        """Notes the end of W, shown in ROW: for the "end" column, or to go under the value."""
+        text = end_text(w, now)
+        if not layout.end_below:
+            ends[row] = text
+        elif text:
+            below[row] = text
+
     for w in shown:
         under = column(w["label"])
         short = short_label(w["label"])
@@ -860,14 +906,20 @@ def account_rows(account, now):
             cells[under][0] = share(w, now)
         else:
             cells[under].append(share(w, now, short + " "))
-            if under == "7d" and "days" not in w:
-                ends[len(cells[under]) - 1] = end_text(w, now)
+            if under == "7d" and not (layout.day_width and "days" in w):
+                end_at(len(cells[under]) - 1, w)
+    for w in shown:
+        if w["label"] == "week":
+            end_at(0, w)
+    # From the last row up, so the rows still to be handled keep their numbers.
+    for row in sorted(below, reverse=True):
+        for found, cell in ((cells["5h"], (0, "")), (cells["7d"], (END_WIDTH, below[row]))):
+            found += [(0, "")] * (row + 1 - len(found))
+            found.insert(row + 1, cell)
     charts = []
     # The week's chart first, beside the account's own values.
     for w in sorted(shown, key=lambda w: w["label"] != "week"):
-        if w["label"] == "week":
-            ends[0] = end_text(w, now)
-        if "days" not in w:
+        if not layout.day_width or "days" not in w:
             continue
         if w["label"] != "week":
             # Named under 7d, on rows below the model's value.
@@ -875,8 +927,12 @@ def account_rows(account, now):
             start = max(len(charts), len(cells["7d"]))
             charts += [""] * (start - len(charts))
             cells["7d"] += [(0, "")] * (start - len(cells["7d"])) + [(len(name), name)]
-            ends[start] = end_text(w, now)
-        charts += day_chart(w, chart_dates(now), now)
+            text = end_text(w, now)
+            if not layout.end_below:
+                ends[start] = text
+            elif text:
+                cells["7d"].append((END_WIDTH, text))
+        charts += day_chart(w, chart_dates(now), now, layout.day_width)
     rows = []
     for i in range(max(len(charts), *map(len, cells.values()))):
         row = {key: found[i] if i < len(found) else (0, "") for key, found in cells.items()}
@@ -898,18 +954,44 @@ def account_rows(account, now):
     return rows, notes
 
 
-def render(found, as_json, now):
+def wrapped(text, room):
+    """TEXT in lines of at most ROOM columns, broken between words; a command in backticks,
+    or a word longer than ROOM, stays whole. All of it when ROOM is None.
+    """
+    if room is None or len(ESCAPE.sub("", text)) <= room:
+        return [text]
+    lines, width = [], 0
+    for word in re.findall(r"[^\s`]*`[^`]*`\S*|\S+", text):
+        length = len(ESCAPE.sub("", word))
+        if lines and width + 1 + length <= room:
+            lines[-1] += " " + word
+            width += 1 + length
+        else:
+            lines.append(word)
+            width = length
+    return lines
+
+
+def render(found, as_json, now, columns=None):
+    """The saved accounts as the table that fits COLUMNS (None: the widest, unwrapped), or JSON."""
     if as_json:
         return json.dumps(found, indent=2)
     names = [short_name(a["name"]) for a in found]
     first = max([0, *map(len, names)])
-    tables = [account_rows(a, now) for a in found]
-    widths = {key: max([len(key), *(row[key][0] for rows, _ in tables for row, *_ in rows)]) for key in ("5h", "7d")}
+    for layout in LAYOUTS:
+        tables = [account_rows(a, now, layout) for a in found]
+        widths = {key: max([len(key), *(row[key][0] for rows, _ in tables for row, *_ in rows)]) for key in ("5h", "7d")}
+        charted = any(chart for rows, _ in tables for _, chart, _ in rows)
+        ended = any(end for rows, _ in tables for *_, end in rows)
+        chart_width = DAY_COLUMNS * layout.day_width
+        needed = first + sum(1 + width for width in widths.values())
+        needed += (1 + chart_width if charted else 0) + (1 + END_WIDTH if ended else 0)
+        if columns is None or needed <= columns:
+            break
     header = [" " * first, *(f"{key:<{width}}" for key, width in widths.items())]
-    charted = any(chart for rows, _ in tables for _, chart, _ in rows)
     if charted:
-        header.append("".join(f"{f'{day:%a}'[:2]:^{DAY_WIDTH}}" for day in chart_dates(now)))
-    if any(end for rows, _ in tables for *_, end in rows):
+        header.append("".join(f"{f'{day:%a}'[:2]:^{layout.day_width}}" for day in chart_dates(now)))
+    if ended:
         header.append(f"{'end':^{END_WIDTH}}")
     lines = [" ".join(header).rstrip()]
     for name, (rows, notes) in zip(names, tables):
@@ -918,12 +1000,13 @@ def render(found, as_json, now):
             parts += [text + " " * (widths[key] - width) for key, (width, text) in row.items()]
             if end:
                 if charted and not chart:
-                    chart = " " * (DAY_COLUMNS * DAY_WIDTH)
+                    chart = " " * chart_width
                 parts_after = [chart, end] if charted else [end]
             else:
                 parts_after = [chart]
             lines.append(" ".join([*parts, *parts_after]).rstrip())
-        lines += [f"{'':<{first}} {note}" for note in notes]
+        room = None if columns is None else columns - first - 1
+        lines += [f"{'':<{first}} {line}" for note in notes for line in wrapped(note, room)]
     return "\n".join(lines)
 
 
@@ -943,23 +1026,32 @@ def record():
     return 0
 
 
-def show(as_json):
-    """Prints the saved accounts and returns the exit status."""
+def terminal_columns():
+    """The width of the terminal stdout is, or None: not a terminal, or one that does not say."""
+    if not sys.stdout.isatty():
+        return None
+    return os.get_terminal_size(sys.stdout.fileno()).columns or None
+
+
+def show(as_json, columns):
+    """Prints the saved accounts to fit COLUMNS and returns the exit status."""
     store = load_store()
     now = time.time()
     found = accounts(store, now)
     if not found:
         print("ai-usage: nothing saved yet; the service or `ai-usage --live` collects", file=sys.stderr)
         return 1
-    print(render(found, as_json, now))
+    print(render(found, as_json, now, columns))
     if not as_json:
         at = store["collected_at"]
         if at is None:
-            print("\nno collection has finished yet")
+            print("\n" + "\n".join(wrapped("no collection has finished yet", columns)))
         else:
             late = time.time() - at > 2 * SERVICE_INTERVAL
-            hint = "; is the service running? launchctl print gui/$(id -u)/dev.frolow.ai-usage" if late else ""
-            print(f"\ncollected {datetime.fromtimestamp(at):%H:%M:%S} ({age(at)}){hint}")
+            quote = "" if columns is None else "`"  # keeps the command whole when wrapped
+            hint = f"; is the service running? {quote}launchctl print gui/$(id -u)/dev.frolow.ai-usage{quote}" if late else ""
+            line = f"collected {datetime.fromtimestamp(at):%H:%M:%S} ({age(at)}){hint}"
+            print("\n" + "\n".join(wrapped(line, columns)))
     return 1 if any(a["error"] for a in found) else 0
 
 
@@ -972,18 +1064,35 @@ def clock():
     return f"{datetime.now():%a %d.%m.%Y %H:%M:%S}"
 
 
-def tick(until, ticking):
-    """Waits for UNTIL; if TICKING, rewrites the clock on the cursor's line as each second begins."""
+def resize_wakes():
+    """A descriptor that turns readable when a signal arrives, SIGWINCH (a new size) among them."""
+    readable, writable = os.pipe()
+    os.set_blocking(readable, False)
+    os.set_blocking(writable, False)
+    signal.set_wakeup_fd(writable, warn_on_full_buffer=False)
+    signal.signal(signal.SIGWINCH, lambda *_: None)  # an ignored signal would write nothing
+    return readable
+
+
+def tick(until, wakes, columns):
+    """Waits for UNTIL; with WAKES (a terminal's clock), rewrites the clock on the cursor's line
+    as each second begins, and returns early once the terminal is no longer COLUMNS wide.
+    """
     while (now := time.time()) < until:
-        if ticking:
-            print(f"\r\033[2K{clock()}", end="", flush=True)
-            time.sleep(min(1 - now % 1, until - now))  # interval: wall clock (read-only observer)
+        if wakes is not None:
+            if terminal_columns() != columns:
+                return
+            print(f"\r\033[2K{clock()[:columns]}", end="", flush=True)
+            wait = min(1 - now % 1, until - now)
+            if select.select([wakes], [], [], wait)[0]:  # interval: wall clock (read-only observer)
+                os.read(wakes, 4096)
         else:
             time.sleep(until - now)  # interval: wall clock (read-only observer)
 
 
 def watch(interval, as_json, fetching):
     ticking = sys.stdout.isatty() and not as_json
+    wakes = resize_wakes() if ticking else None
     while True:
         # Fetch first, so the old screen stays up while the requests run.
         if fetching:
@@ -994,15 +1103,16 @@ def watch(interval, as_json, fetching):
                 if graphics():
                     print("\033_Ga=d,d=A\033\\", end="")  # the last screen's images
                 print("\033[H\033[2J\033[3J", end="")
-            show(as_json)
+            columns = terminal_columns()
+            show(as_json, columns)
             if not as_json:
                 print(f"next {datetime.fromtimestamp(due):%H:%M:%S}  (Ctrl+C to quit)")
                 # No newline in a terminal: tick() rewrites this line.
-                print(clock(), end="" if ticking else "\n")
+                print(clock()[:columns], end="" if ticking else "\n")
             sys.stdout.flush()
             # A terminal is redrawn every minute, so the ages and countdowns stay true.
             now = time.time()
-            tick(min(now + 60 - now % 60, due) if sys.stdout.isatty() else due, ticking)
+            tick(min(now + 60 - now % 60, due) if sys.stdout.isatty() else due, wakes, columns)
             if time.time() >= due:  # delay: external polling (provider usage APIs), the next round
                 break
 
@@ -1027,7 +1137,7 @@ def main():
             watch(args.n, args.json, args.live)
         if args.live:
             live()
-        status = show(args.json)
+        status = show(args.json, terminal_columns())
         if not args.json:
             print(clock())
         return status

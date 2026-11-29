@@ -42,7 +42,8 @@ touches at most 8 dates. It shows every saved week of the window, not only the
 current one; a day on which one week ends and the next starts adds up the two. A
 chart is one row of bars, one of numbers and one of dates. The row of bars holds
 0% to 200% of an even day's use, 1/7 of the week, so the dashed line in its middle
-is 100%; a bar under it leaves it visible, and a day over 200% fills the row. The
+is 100%, and a day over 200% fills the row. Ghostty and kitty draw the row as an
+image; elsewhere it is block characters, which cut the line where they stand. The
 number under a bar is its percentage: green up to 100%, yellow up to 200%, red past that. The
 providers report only the week's total, so the store keeps, for 3 weeks, the
 runs of equal readings, and a day is how far its totals rose above the highest
@@ -58,6 +59,7 @@ The sources are the ones AgentDeck's ad-usage reads.
 """
 
 import argparse
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -66,13 +68,16 @@ import math
 import os
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -90,6 +95,8 @@ DAY = 24 * 60 * 60
 KEEP = 21 * DAY
 DAY_COLUMNS = 8  # the dates a week usually touches
 DAY_WIDTH = 7  # "700%*" and a space before it
+# The chart image's colours: the terminal's red, yellow and green, and a grey for the line.
+RGB = {31: (141, 25, 18), 33: (154, 153, 49), 32: (74, 163, 47), 90: (150, 150, 150)}
 EIGHTHS = " ▁▂▃▄▅▆▇█"
 SERVICE_INTERVAL = 600  # delay: external polling (provider usage APIs), the StartInterval of the launchd agent
 GEMINI_WINDOWS = {"weekly": "week", "daily": "day", "five_hour": "5h"}
@@ -624,6 +631,54 @@ def colored(text, color):
     return f"\033[{color}m{text}\033[0m" if sys.stdout.isatty() else text
 
 
+def graphics():
+    """Whether the terminal draws images (the kitty graphics protocol); not through a multiplexer."""
+    return sys.stdout.isatty() and os.environ.get("TERM") in ("xterm-ghostty", "xterm-kitty")
+
+
+def cell_pixels():
+    """The width and height of a terminal cell, in pixels."""
+    rows, columns, width, height = struct.unpack("HHHH", fcntl.ioctl(sys.stdout, termios.TIOCGWINSZ, bytes(8)))
+    if rows and columns and width and height:
+        return width // columns, height // rows
+    return 10, 20  # a terminal that does not say; the image is scaled to its cells anyway
+
+
+def bar_image(points, width, height):
+    """RGBA rows of the bars of the days' POINTS (None: no bar), a cell being WIDTH by HEIGHT pixels.
+
+    The picture is two even days' shares of the week high: the dashed 100% line is in its middle.
+    """
+    across = len(points) * DAY_WIDTH * width
+    pixels = bytearray(4 * across * height)
+
+    def fill(left, right, top, bottom, color):
+        for y in range(top, bottom):
+            pixels[4 * (y * across + left) : 4 * (y * across + right)] = bytes((*RGB[color], 255)) * (right - left)
+
+    thick, dash = max(1, height // 16), max(2, width // 3)
+    for left in range(0, across, 2 * dash):
+        fill(left, min(left + dash, across), (height - thick) // 2, (height - thick) // 2 + thick, 90)
+    for day, used in enumerate(points):
+        if not used:
+            continue
+        tall = min(max(math.ceil(used * 7 / 200 * height - 1e-9), 2), height)  # any use shows
+        left = (day * DAY_WIDTH + 2) * width  # above the day's number
+        fill(left, left + 4 * width, height - tall, height, day_color(used))
+    return bytes(pixels)
+
+
+def image(pixels, width, height, columns):
+    """The escape codes that draw RGBA PIXELS over one row of COLUMNS cells, the cursor staying put."""
+    data = base64.standard_b64encode(zlib.compress(pixels)).decode()
+    chunks = [data[i : i + 4096] for i in range(0, len(data), 4096)]
+    codes = []
+    for i, chunk in enumerate(chunks):
+        keys = f"a=T,f=32,o=z,s={width},v={height},c={columns},r=1,C=1,q=2," if i == 0 else ""
+        codes.append(f"\033_G{keys}m={int(i < len(chunks) - 1)};{chunk}\033\\")
+    return "".join(codes)
+
+
 def day_chart(week, dates, now):
     """The lines of one weekly window's chart, a column for each of DATES; none without a history.
 
@@ -637,24 +692,19 @@ def day_chart(week, dates, now):
         (date.fromtimestamp(reset - 7 * DAY), date.fromtimestamp(min(now, reset - 1)))
         for reset in week["week_resets"]
     ]
-    def line(text):  # the 100% line where no bar stands: dashed and grey
-        return colored(text.replace(" ", "╌"), 90)
-
-    bars = []
-    for day in dates:
-        # The row is two even days' shares of the week high, so the line is one; any use shows.
-        points = known[day]["points"] if day in known else 0
-        fill = min(math.ceil(points * 7 / 200 * 8 - 1e-9), 8)
-        glyph, color = EIGHTHS[fill], day_color(points)
-        if not fill:
-            text = line("    ")
-        elif fill < 4 and sys.stdout.isatty():
-            # A bar under the line leaves it visible: struck through in every other cell, in the bar's colour.
-            text = (colored(glyph, f"{color};9") + colored(glyph, color)) * 2
-        else:
-            text = colored(glyph * 4, color)
-        bars.append(line("  ") + text + line(" "))
-    lines = ["".join(bars)]
+    points = [known[day]["points"] if day in known else None for day in dates]
+    if graphics():
+        width, height = cell_pixels()
+        columns = len(dates) * DAY_WIDTH
+        lines = [image(bar_image(points, width, height), columns * width, height, columns)]
+    else:
+        # The same in characters, the line cut where a bar stands.
+        bars = []
+        for used in points:
+            fill = min(math.ceil((used or 0) * 7 / 200 * 8 - 1e-9), 8)
+            text = colored(EIGHTHS[fill] * 4, day_color(used)) if fill else colored("╌" * 4, 90)
+            bars.append(colored("╌╌", 90) + text + colored("╌", 90))
+        lines = ["".join(bars)]
     texts = []
     for day in dates:
         cell = known.get(day)
@@ -788,6 +838,8 @@ def watch(interval, as_json, fetching):
         due = time.time() + interval  # delay: external polling (provider usage APIs) at the -n of the user
         while True:
             if sys.stdout.isatty():
+                if graphics():
+                    print("\033_Ga=d,d=A\033\\", end="")  # the last screen's images
                 print("\033[H\033[2J\033[3J", end="")
             show(as_json)
             if not as_json:

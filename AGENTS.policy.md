@@ -4,8 +4,10 @@
 
 Before testing or reloading Hammerspoon, read `~/.hammerspoon/AGENTS.md`: reloading through `hs` IPC crashes it, and opening its windows steals the user's keyboard focus.
 
-Test `scripts/ai-usage` on fake data (load it with `runpy` and replace its fetching functions and `HISTORY`), never by
-running it against the real accounts: repeated runs make the providers answer HTTP 429 for the user too.
+Test `scripts/ai-usage` on fake data (load it with `runpy` and replace its fetching functions and `STATE`), never by
+asking the real accounts (`--live`, `--record`): repeated requests make the providers answer HTTP 429 for the user too.
+Check a change to what it shows also by running plain `ai-usage`, which only reads the saved store, in a pseudo-terminal
+and looking at the screen as an image, with the block and line characters drawn to fill their cells as a terminal does.
 
 Commit messages in the dotfiles repository start with the area they touch, then a colon: the tool, app or script the
 change is about, e.g. `rormpc: max_fps 60`, `hammerspoon: show app icons in the launcher`, `musicdb delete: …`,

@@ -1,11 +1,21 @@
 #!/bin/sh
 # `claude` that picks the Claude subscription underneath. It runs the next
-# `claude` in PATH (this one skipped) on the second account (CLAUDE_CONFIG_DIR
-# ~/.claude-2, as ~/scripts/claude2) when the FIRST account's weekly use is
-# 90% or more, else on the first. The figure is ai-usage's store (written by its
-# launchd service), read once per start; with an error on the account, a past
-# reset or no store it is unknown and the first account is used. The second
-# account's use is never read.
+# `claude` in PATH (this one skipped) on the first account or on the second
+# (CLAUDE_CONFIG_DIR ~/.claude-2, as ~/scripts/claude2), from ai-usage's store
+# (written by its launchd service), read once per start:
+#  - An account is known when the store holds a "week" window of it; it is free
+#    when its "week" and "5h" windows are both under 98% (a window past its
+#    reset does not count). Per-model windows are not read.
+#  - An account with an error is judged by the last good windows ai-usage keeps
+#    beside it: an unused account's token expires, and only a start on it renews
+#    the token, so an error must not rule it out.
+#  - Both free: the one whose week resets first, as what is left then is lost.
+#    A week with no reset time, or a past one, counts as the latest; a tie goes
+#    to the first.
+#  - One free: that one.
+#  - Both known, neither free: the one that is free again first.
+#  - Otherwise (the first not known free, the second not free or not known;
+#    no store): the first.
 #  - CLAUDE_CONFIG_DIR already set: the caller chose (claude2, AgentDeck's
 #    handoff); nothing is changed.
 #  - -c/--continue/-r/--resume are picked like any start: ~/.claude-2 links
@@ -43,8 +53,22 @@ case "${CLAUDE_ACCOUNT:-}" in
 2) second "$@" ;;
 esac
 store="$HOME/.local/state/ai-usage/store.json"
-used=$(jq -r --argjson now "$(date +%s)" '[.accounts.claude1 | select(.error == "") | .windows[]? | select(.label == "week" and (.resets_at // 0) > $now) | .used_percent] | first // empty' "$store" 2>/dev/null || true)
-if [ -n "$used" ] && [ "$(printf '%s\n' "$used" | awk '{print ($1 >= 90) ? 1 : 0}')" = 1 ]; then
-	second "$@"
-fi
+pick=$(jq -r '
+	now as $now
+	| def ahead: .resets_at == null or .resets_at > $now;
+	def state:
+		select(. != null)
+		| (first(.windows[]? | select(.label == "week")) | if ahead then . else {} end) as $week
+		| [.windows[]? | select(ahead)] as $open
+		| [$open[] | select((.label == "week" or .label == "5h") and .used_percent >= 98) | .resets_at // infinite] as $full
+		| {free: ($full == []), again: ($full | max), reset: ($week.resets_at // infinite)};
+	(first(.accounts.claude1 | state) // null) as $a
+	| (first(.accounts.claude2 | state) // null) as $b
+	| if $b == null then 1
+	  elif $a == null then (if $b.free then 2 else 1 end)
+	  elif $a.free and $b.free then (if $b.reset < $a.reset then 2 else 1 end)
+	  elif $a.free or $b.free then (if $b.free then 2 else 1 end)
+	  elif $b.again < $a.again then 2
+	  else 1 end' "$store" 2>/dev/null) || pick=
+[ "$pick" = 2 ] && second "$@"
 exec "$next" "$@"

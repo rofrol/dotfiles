@@ -1,0 +1,9 @@
+#!/bin/sh
+# The fff MCP server for the agents: fff-mcp on the working directory, except
+# in HOME, which fff-mcp refuses to index: there it indexes ~/scripts. Indexing
+# all of HOME (--enable-home-scan) would take in private files too, as without a
+# .git there fff does not read ~/.ignore.
+# Registered at Claude Code's user scope for both accounts (see claude2-setup).
+set -eu
+[ "$(pwd -P)" != "$(cd "$HOME" && pwd -P)" ] || set -- "$HOME/scripts" "$@"
+exec fff-mcp "$@"

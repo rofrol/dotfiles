@@ -61,11 +61,11 @@ done
 # server, whether or not it connects from here.
 if ! command -v claude >/dev/null 2>&1; then
 	echo "skipped  mcp fff: claude is not in PATH"
-elif ! env -u CLAUDE_CONFIG_DIR claude mcp get fff >/dev/null 2>&1; then
+elif ! env -u CLAUDE_CONFIG_DIR CLAUDE_ACCOUNT=1 claude mcp get fff >/dev/null 2>&1; then
 	echo "skipped  mcp fff: the first account has no fff server"
 elif CLAUDE_CONFIG_DIR=$second claude mcp get fff >/dev/null 2>&1; then
 	echo "ok       mcp fff"
-elif CLAUDE_CONFIG_DIR=$second claude mcp add -s user fff -- fff-mcp >/dev/null; then
+elif CLAUDE_CONFIG_DIR=$second claude mcp add -s user fff -- "$HOME/scripts/fff-mcp-here" >/dev/null; then
 	echo "added    mcp fff"
 else
 	echo "FAILED   mcp fff: claude mcp add did not succeed" >&2

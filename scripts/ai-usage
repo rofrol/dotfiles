@@ -37,8 +37,10 @@ usually touches at most 8 dates. Each weekly window has a bar chart there, under
 its account's rows and named left of its line, over every saved week of it, not
 only the current one; a day on which one week ends and the next starts adds up
 the two. The horizontal line is
-100%: an even day's use, 1/7 of the week. A row of the chart is 100%, so a bar through the line used
-more than that; the chart grows upwards to hold its highest day. The number under
+100%: an even day's use, 1/7 of the week. A chart has one row up to the line and
+one over it, so a bar through the line used more than 100%. The row over the line
+reaches the chart's highest day, at least 200%: its scale differs between charts
+and from the row under it. The number under
 a bar is its percentage: green up to 100%, yellow up to 200%, red past that. The
 providers report only the week's total, so the store keeps, for 3 weeks, the
 runs of equal readings, and a day is how far its totals rose above the highest
@@ -624,7 +626,7 @@ def colored(text, color):
 def day_chart(week, dates, now):
     """The lines of one weekly window's chart under the DATES columns; none without a history.
 
-    From the top: the rows over 100%, the 100% line, the row up to it and the numbers.
+    From the top: the row over 100%, the 100% line, the row up to it and the numbers.
     """
     days = week.get("days")
     if days is None:
@@ -634,24 +636,21 @@ def day_chart(week, dates, now):
         (date.fromtimestamp(reset - 7 * DAY), date.fromtimestamp(min(now, reset - 1)))
         for reset in week["week_resets"]
     ]
-    # Each shown day's height in eighths of a row; a row is a seventh of the week, and any use shows.
-    heights = {day: math.ceil(known[day]["points"] * 7 / 100 * 8 - 1e-9) for day in dates if day in known}
-    rows = max([2, *(math.ceil(h / 8) for h in heights.values())])  # at least one row over the line
-    lines = []
-    for row in reversed(range(rows)):
-        if row == 0:  # the line goes between the first row and the ones over it
-            parts = []
-            for day in dates:
-                over = heights.get(day, 0) > 8
-                bar = colored("████", day_color(known[day]["points"])) if over else "────"
-                parts.append("──" + bar + "─")
-            lines.append("".join(parts))
-        parts = []
-        for day in dates:
-            fill = min(max(heights.get(day, 0) - 8 * row, 0), 8)
-            text = EIGHTHS[fill] * 4
-            parts.append("  " + (colored(text, day_color(known[day]["points"])) if fill else text) + " ")
-        lines.append("".join(parts))
+    # Each shown day as a percentage of an even day's share, a seventh of the week.
+    shares = {day: known[day]["points"] * 7 for day in dates if day in known}
+    top = max([200, *shares.values()])
+    parts = ([], [], [])  # over the line, the line, up to it
+    for day in dates:
+        share = shares.get(day, 0)
+        # Eighths of each of the two rows; any use shows.
+        over = math.ceil(max(share - 100, 0) / (top - 100) * 8 - 1e-9)
+        under = math.ceil(min(share, 100) / 100 * 8 - 1e-9)
+        for part, fill, gap in ((parts[0], over, " "), (parts[1], 8 if over else 0, "─"), (parts[2], under, " ")):
+            text = EIGHTHS[fill] * 4 if fill else gap * 4
+            if fill:
+                text = colored(text, day_color(known[day]["points"]))
+            part.append(gap * 2 + text + gap)
+    lines = ["".join(part) for part in parts]
     texts = []
     for day in dates:
         cell = known.get(day)

@@ -1,0 +1,5 @@
+Remove the uncommitted-notes hook
+
+Ruling 2026-11-29 (the owner): remove the whole hook, with its two filed defects (btu2pa here, i6hauw in agent-kit). Not chosen: keep it without fixing attribution; fix both defects. Accepted with it: outside rr2 runs only the rule "commit by path" remains; rr2 itself refuses to integrate a run whose worktree has uncommitted changes.
+
+Do: remove the four hook entries that call `uncommitted-notes.sh` (check, record, snapshot, compare) from `~/.claude/settings.json` and from `~/.claude-2/settings.json` where present, first; then delete `~/.claude/hooks/uncommitted-notes.sh` and its tests, if any, and every rule or document that tells a session to rely on it (search the home repository and agent-kit; a change in agent-kit goes through its queue). Running sessions keep the old settings, so check that a missing script does not block their tool calls, or say that they need a restart. Commit by explicit path only this item's hunks. The state directory `~/.local/state/claude-uncommitted-notes` holds ledgers: say what is there and leave it to the owner.

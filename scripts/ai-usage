@@ -14,7 +14,9 @@ minutes (~/Library/LaunchAgents/dev.frolow.ai-usage.plist, its log in
 ~/Library/Logs/ai-usage.log). Otherwise ai-usage only shows what is saved, with
 the age of an account's reading once it is over 20 minutes old; --live asks the providers first. With -n the
 screen is shown again every SECONDS until Ctrl+C (with --live, fetched again
-too). An account whose API answered with Retry-After is not asked before then.
+too). The bottom line is the date and the clock with seconds (not with --json); it
+ticks while -n shows the screen in a terminal and stands while --live asks the
+providers. An account whose API answered with Retry-After is not asked before then.
 An account once saved stays shown, with an error when it cannot be read.
 Everything is saved in ~/.local/state/ai-usage/store.json.
 
@@ -885,7 +887,22 @@ def live():
         print("ai-usage: another ai-usage is collecting; showing what is saved", file=sys.stderr)
 
 
+def clock():
+    return f"{datetime.now():%a %d.%m.%Y %H:%M:%S}"
+
+
+def tick(until, ticking):
+    """Waits for UNTIL; if TICKING, rewrites the clock on the cursor's line as each second begins."""
+    while (now := time.time()) < until:
+        if ticking:
+            print(f"\r\033[2K{clock()}", end="", flush=True)
+            time.sleep(min(1 - now % 1, until - now))  # interval: wall clock (read-only observer)
+        else:
+            time.sleep(until - now)  # interval: wall clock (read-only observer)
+
+
 def watch(interval, as_json, fetching):
+    ticking = sys.stdout.isatty() and not as_json
     while True:
         # Fetch first, so the old screen stays up while the requests run.
         if fetching:
@@ -899,11 +916,12 @@ def watch(interval, as_json, fetching):
             show(as_json)
             if not as_json:
                 print(f"next {datetime.fromtimestamp(due):%H:%M:%S}  (Ctrl+C to quit)")
+                # No newline in a terminal: tick() rewrites this line.
+                print(clock(), end="" if ticking else "\n")
             sys.stdout.flush()
             # A terminal is redrawn every minute, so the ages and countdowns stay true.
             now = time.time()
-            step = 60 - now % 60 if sys.stdout.isatty() else due - now
-            time.sleep(max(0, min(step, due - now)))  # interval: wall clock (read-only observer)
+            tick(min(now + 60 - now % 60, due) if sys.stdout.isatty() else due, ticking)
             if time.time() >= due:  # delay: external polling (provider usage APIs), the next round
                 break
 
@@ -928,8 +946,13 @@ def main():
             watch(args.n, args.json, args.live)
         if args.live:
             live()
-        return show(args.json)
+        status = show(args.json)
+        if not args.json:
+            print(clock())
+        return status
     except KeyboardInterrupt:
+        if args.n and not args.json and sys.stdout.isatty():
+            print()  # after the clock's line
         return 0
     except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
         # An unreadable store is left as it is, for the user to look at.

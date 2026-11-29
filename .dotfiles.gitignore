@@ -269,7 +269,6 @@ __pycache__/
 
 !/.claude/hooks/
 /.claude/hooks/*
-!/.claude/hooks/uncommitted-notes.sh
 !/.claude/hooks/question-preview.py
 !/.claude/hooks/odin-skill.py
 !/.claude/hooks/test_odin_skill.py
@@ -291,7 +290,6 @@ __pycache__/
 !/.claude/CLAUDE.md
 !/.claude/hooks/delay-check.py
 !/.claude/hooks/test_delay_check.py
-!/.claude/hooks/uncommitted-notes-test.sh
 !/.config/emacs.old/
 /.config/emacs.old/*
 !/.config/emacs.old/.gitignore

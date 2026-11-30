@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Store the API key in macOS Keychain with:
+# security add-generic-password -a "$USER" -s anthropic-api-credits -w
+# This selects API billing, not subscription extra usage. It never tops up.
+# Pi's explicit runtime override is required to avoid stored OAuth taking over.
+set -euo pipefail
+set +x  # Never trace the key or the expanded API-key argument.
+if ! ANTHROPIC_API_KEY=$(security find-generic-password -a "$USER" -s anthropic-api-credits -w 2>/dev/null) || [ -z "$ANTHROPIC_API_KEY" ]; then
+  echo 'claude-api: API key unavailable in Keychain; claude-api was not started' >&2
+  exit 1
+fi
+export ANTHROPIC_API_KEY
+exec claude "$@"

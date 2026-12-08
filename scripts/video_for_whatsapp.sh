@@ -339,7 +339,7 @@ else
 
     ffmpeg -y -i "$INPUT" \
         -c:v libx264 \
-        -profile:v high -level 4.1 \
+        -profile:v high \
         -preset "${PRESET}" \
         -crf "${CRF}" \
         -maxrate "${MAXRATE}" -bufsize "${BUFSIZE}" \

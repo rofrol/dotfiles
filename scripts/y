@@ -52,6 +52,8 @@ if [[ $playlist == true ]]; then
 	args+=(--yes-playlist)
 fi
 if [[ $whatsapp == true ]]; then
+	# Up to 1080p in H.264, so the conversion only has to remux.
+	args+=(-S 'res:1080,fps,vcodec:h264')
 	args+=(--exec 'after_move:video_for_whatsapp.sh {}')
 fi
 

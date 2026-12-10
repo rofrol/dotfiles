@@ -22,3 +22,6 @@ debug.log
 
 # Zig build caches (Bend 2 native builds write ./target/zig-cache)
 zig-cache/
+
+# Claude Code session worktrees, kept inside the checkout a session started in
+**/.claude/worktrees/

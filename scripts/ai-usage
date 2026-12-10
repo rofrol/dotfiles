@@ -40,8 +40,7 @@ claude, OA: codex, GO: gemini) has a row with how much of each window is used,
 followed by the time to its reset where one is reported, beside it the bars of
 its week, and in the last column, "end", when that week ends. The row below holds the numbers of the bars and, under their column,
 the windows of one model, like 3p5h and 3p7d (agy's Claude and GPT) under 5h and
-7d. "fable week" shows, as f7d under 7d, only for AN2; the other accounts leave it to
---json. Balances, errors, windows of other lengths and
+7d, and "fable week" as f7d under 7d. Balances, errors, windows of other lengths and
 an old reading's age follow on their own rows.
 
 Each weekly window shown has a bar chart; one of another window than 7d is named
@@ -136,7 +135,6 @@ GEMINI_WINDOWS = {"weekly": "week", "daily": "day", "five_hour": "5h"}
 HOME = Path.home()
 ESCAPE = re.compile("\033\\[[0-9;]*m")
 DEFAULT_DIR = HOME / ".claude"
-FABLE_SHOWN = {"claude2"}  # accounts whose "fable week" the screen shows (f7d); the rest leave it to --json
 WINDOWS = {
     "five_hour": "5h",
     "seven_day": "week",
@@ -884,7 +882,7 @@ def account_rows(account, now, layout):
     """An account's table rows, each ({column: (width, text)}, a chart's line, a week's end),
     and its notes.
     """
-    shown = [w for w in account["windows"] if w["label"] != "fable week" or account["name"] in FABLE_SHOWN]
+    shown = account["windows"]
     cells = {"5h": [(0, "")], "7d": [(0, "")]}  # the account's own window, then the models'
     notes = []
     ends = {}  # row: the end of the week shown there, in the "end" column

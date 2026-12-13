@@ -5,7 +5,9 @@
 # from ~/.config/yt-dlp/config.
 #
 #   y [-l LANG] [-p] [yt-dlp args...] URL...
-#     -l LANG  subtitle language (default: en); "none" = no subtitles
+#     -l LANG  subtitle language; "none" = no subtitles. Default: pl if the
+#              original audio is Polish, else en, preferring the untranslated
+#              automatic track (yt-dlp-plugins/y)
 #     -p       download the whole playlist
 #
 # Old names are symlinks to this file and only change the defaults:
@@ -20,7 +22,7 @@
 
 set -euo pipefail
 
-lang=en
+lang=auto
 playlist=false
 whatsapp=false
 
@@ -45,6 +47,11 @@ done
 args=()
 if [[ $lang == none ]]; then
 	args+=(--no-write-subs --no-write-auto-subs)
+elif [[ $lang == auto ]]; then
+	# Nothing is selected until the plugin chooses the language.
+	args+=(--sub-format vtt --write-auto-subs --write-subs --sub-langs=-all)
+	args+=(--plugin-dirs "$(dirname "$0")/yt-dlp-plugins")
+	args+=(--use-postprocessor OrigSubs:when=pre_process)
 else
 	args+=(--sub-format vtt --write-auto-subs --write-subs --sub-langs "$lang")
 fi

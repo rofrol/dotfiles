@@ -13,6 +13,9 @@
 --compat-options no-keep-subs
 --embed-metadata
 #--embed-thumbnail
+# The video's original thumbnail beside it, for content-browser
+# (https://github.com/rofrol/content-browser)
+--write-thumbnail
 --embed-chapters
 --merge-output-format mkv
 #--sponsorblock-remove sponsor,selfpromo,interaction

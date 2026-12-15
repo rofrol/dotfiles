@@ -1,8 +1,8 @@
 #!/bin/sh
 # `claude` that picks the Claude subscription underneath. It runs the next
 # `claude` in PATH (this one skipped) on the first account or on the second
-# (CLAUDE_CONFIG_DIR ~/.claude-2, as ~/scripts/claude2), from ai-usage's store
-# (written by its launchd service), read once per start:
+# (CLAUDE_CONFIG_DIR ~/.claude-2, as ~/scripts/claude2), from `ai-usage --json`
+# (the readings its launchd service saves), read once per start:
 #  - An account is known when the store holds a "week" window of it; it is free
 #    when its "week" and "5h" windows are both under 98% (a window past its
 #    reset does not count). Per-model windows are not read.
@@ -52,8 +52,7 @@ case "${CLAUDE_ACCOUNT:-}" in
 1) exec "$next" "$@" ;;
 2) second "$@" ;;
 esac
-store="$HOME/.local/state/ai-usage/store.json"
-pick=$(jq -r '
+pick=$("$HOME/.local/bin/ai-usage" --json 2>/dev/null | jq -r '
 	now as $now
 	| def ahead: .resets_at == null or .resets_at > $now;
 	def state:
@@ -62,13 +61,13 @@ pick=$(jq -r '
 		| [.windows[]? | select(ahead)] as $open
 		| [$open[] | select((.label == "week" or .label == "5h") and .used_percent >= 98) | .resets_at // infinite] as $full
 		| {free: ($full == []), again: ($full | max), reset: ($week.resets_at // infinite)};
-	(first(.accounts.claude1 | state) // null) as $a
-	| (first(.accounts.claude2 | state) // null) as $b
+	(first(.[] | select(.name == "claude1") | state) // null) as $a
+	| (first(.[] | select(.name == "claude2") | state) // null) as $b
 	| if $b == null then 1
 	  elif $a == null then (if $b.free then 2 else 1 end)
 	  elif $a.free and $b.free then (if $b.reset < $a.reset then 2 else 1 end)
 	  elif $a.free or $b.free then (if $b.free then 2 else 1 end)
 	  elif $b.again < $a.again then 2
-	  else 1 end' "$store" 2>/dev/null) || pick=
+	  else 1 end' 2>/dev/null) || pick=
 [ "$pick" = 2 ] && second "$@"
 exec "$next" "$@"

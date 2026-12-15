@@ -2,15 +2,14 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Collects the usage limits for ~/scripts/ai-usage. -->
+	<!-- Collects the usage limits for ai-usage (~/personal_projects/ai-usage, installed as ~/.local/bin/ai-usage). -->
 	<key>Label</key><string>dev.frolow.ai-usage</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/opt/homebrew/bin/uv</string>
-		<string>run</string>
-		<string>--script</string>
-		<string>/Users/romanfrolow/scripts/ai-usage</string>
-		<string>--record</string>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<!-- launchd expands neither ~ nor $HOME, so a shell does. -->
+		<string>exec "$HOME/.local/bin/ai-usage" --record &gt;&gt;"$HOME/Library/Logs/ai-usage.log" 2&gt;&amp;1</string>
 	</array>
 	<key>EnvironmentVariables</key>
 	<dict>
@@ -20,7 +19,5 @@
 	<key>RunAtLoad</key><true/>
 	<!-- delay: external polling (the providers' usage APIs, which send no notifications) -->
 	<key>StartInterval</key><integer>600</integer>
-	<key>StandardOutPath</key><string>/Users/romanfrolow/Library/Logs/ai-usage.log</string>
-	<key>StandardErrorPath</key><string>/Users/romanfrolow/Library/Logs/ai-usage.log</string>
 </dict>
 </plist>

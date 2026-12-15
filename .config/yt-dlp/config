@@ -12,9 +12,11 @@
 # delete sub file because it will be embeded
 --compat-options no-keep-subs
 --embed-metadata
-# The thumbnail inside the file too (mkv: attachment cover.webp), so players
-# and file managers show it.
+# The thumbnail inside the file too, so players and file managers show it.
+# As JPEG: Matroska's cover art is JPEG or PNG, and many readers skip the
+# cover.webp yt-dlp would attach as is. The file beside the video is the jpg.
 --embed-thumbnail
+--convert-thumbnails jpg
 # The video's original thumbnail beside it, for content-browser
 # (https://github.com/rofrol/content-browser)
 --write-thumbnail

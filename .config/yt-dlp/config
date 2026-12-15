@@ -12,7 +12,9 @@
 # delete sub file because it will be embeded
 --compat-options no-keep-subs
 --embed-metadata
-#--embed-thumbnail
+# The thumbnail inside the file too (mkv: attachment cover.webp), so players
+# and file managers show it.
+--embed-thumbnail
 # The video's original thumbnail beside it, for content-browser
 # (https://github.com/rofrol/content-browser)
 --write-thumbnail

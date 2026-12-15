@@ -20,6 +20,10 @@
 --write-thumbnail
 --embed-chapters
 --merge-output-format mkv
+# Separate video and audio first: the combined format 18 can carry an
+# automatic dub instead of the original audio, and YouTube may serve it cut
+# short (RlS3QooVBxg: 208 KiB, Arabic dub, no picture after embedding).
+-f bv+ba/b
 #--sponsorblock-remove sponsor,selfpromo,interaction
 --no-mtime
 --no-abort-on-error

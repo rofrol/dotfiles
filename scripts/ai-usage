@@ -33,10 +33,14 @@ uses the Codex CLI's own login ($CODEX_HOME, else ~/.codex).
 gemini: the quota of the Google account agy is logged in to, asked with
 `agy -p /quota`. Its "3p" windows are the Claude and GPT models agy offers.
 
+anthropic-api, openai-api: the month's spend of the API organizations (cost reports),
+read with the keychain's anthropic-api-credits and openai-admin-key; both
+endpoints need an admin key.
+
 The screen is a table with one header: 5h, 7d and the last 8 local calendar days
 by weekday, today the last and not over; 8, because a weekly window (it starts 7
 days before its reset) usually touches at most 8 dates. An account (AN1, AN2:
-claude, OA: codex, GO: gemini) has a row with how much of each window is used,
+claude, OA: codex, GO: gemini, AA: Anthropic API, OP: OpenAI API) has a row with how much of each window is used,
 followed by the time to its reset where one is reported, beside it the bars of
 its week, and in the last column, "end", when that week ends. The row below holds the numbers of the bars and, under their column,
 the windows of one model, like 3p5h and 3p7d (agy's Claude and GPT) under 5h and
@@ -203,9 +207,12 @@ def fetch(url, token, headers={}):
     # http.client quotes a bad header value, the secret, in its error.
     if not (token.isascii() and token.isprintable() and len(token.split()) == 1):
         raise ValueError("the token or key has unexpected characters")
-    request = urllib.request.Request(
-        url, headers={"Authorization": f"Bearer {token}", "User-Agent": "ai-usage", **headers}
-    )
+    if "x-api-key" in headers:
+        auth = {"x-api-key": token}
+        headers = {k: v for k, v in headers.items() if k != "x-api-key"}
+    else:
+        auth = {"Authorization": f"Bearer {token}"}
+    request = urllib.request.Request(url, headers={**auth, "User-Agent": "ai-usage", **headers})
     with OPENER.open(request, timeout=20) as response:  # delay: real external deadline (the provider's API)
         return json.load(response)
 
@@ -608,6 +615,66 @@ def changing_store():
         new.replace(STATE / "store.json")
 
 
+def keychain_secret(service):
+    """A generic password of the login keychain, or None when there is none."""
+    result = subprocess.run(
+        ["/usr/bin/security", "find-generic-password", "-a", os.environ.get("USER", ""), "-s", service, "-w"],
+        capture_output=True,
+        text=True,
+        timeout=CLI_DEADLINE,  # delay: real external deadline (the keychain, which may wait on a dialog)
+    )
+    if result.returncode == 44:  # errSecItemNotFound
+        return None
+    if result.returncode != 0:
+        raise OSError(f"keychain: security exited with {result.returncode}")
+    return result.stdout.strip() or None
+
+
+def month_start():
+    now = datetime.now(timezone.utc)
+    return datetime(now.year, now.month, 1, tzinfo=timezone.utc)
+
+
+def api_spend_report(name, service, url, headers, cents):
+    """The month's spend of an API organization as balances, one per currency (cents: Anthropic's 1/100 unit)."""
+    account = new_account(name)
+    try:
+        key = keychain_secret(service)
+        if key is None:
+            account["error"] = f'no key in the keychain: security add-generic-password -a "$USER" -s {service} -w'
+            return account
+        body = fetch(url, key, headers)
+        if body.get("has_more"):
+            account["error"] = "the costs span more than one page"
+            return account
+        spend = {}
+        for bucket in body.get("data") or []:
+            for result in bucket.get("results") or []:
+                if cents:
+                    value, currency = number(result["amount"]) / 100, result.get("currency")
+                else:
+                    value, currency = number(result["amount"]["value"]), result["amount"].get("currency")
+                currency = (currency or "USD").upper()
+                spend[currency] = spend.get(currency, 0) + value
+        account["balances"] = [{"currency": f"{c} this month", "amount": v} for c, v in sorted(spend.items())] or [
+            {"currency": "USD this month", "amount": 0.0}
+        ]
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, subprocess.TimeoutExpired) as e:
+        request_error(account, e, "the key must be an admin key")
+    return account
+
+
+def anthropic_api_report():
+    start = month_start().strftime("%Y-%m-%dT%H:%M:%SZ")
+    url = f"https://api.anthropic.com/v1/organizations/cost_report?starting_at={start}&bucket_width=1d&limit=31"
+    return api_spend_report("anthropic-api", "anthropic-api-credits", url, {"anthropic-version": "2023-06-01", "x-api-key": ""}, True)
+
+
+def openai_api_report():
+    url = f"https://api.openai.com/v1/organization/costs?start_time={int(month_start().timestamp())}&bucket_width=1d&limit=31"
+    return api_spend_report("openai-api", "openai-admin-key", url, {}, False)
+
+
 def merge(store, report, now):
     """Puts one account's report in the store; returns its new error, "ok" at an error's end, else ""."""
     name = report["name"]
@@ -644,6 +711,7 @@ def collect(log=lambda name, change: None):
         known = load_store()["accounts"]
         sources = {name: (lambda n=name, p=path: claude_report(n, p)) for name, path in claude_dirs()}
         sources.update(codex=codex_report, gemini=gemini_report)
+        sources.update({"anthropic-api": anthropic_api_report, "openai-api": openai_api_report})
         for name in [*sources, *(n for n in known if n not in sources)]:
             if (known.get(name, {}).get("not_before") or 0) > time.time():
                 continue
@@ -670,7 +738,7 @@ def accounts(store, now):
     A weekly window with a history gets its "days", the "week_resets" of the weeks they cover
     and, until its reset, its "end".
     """
-    found = sorted(store["accounts"].values(), key=lambda a: ({"codex": 1, "gemini": 2}.get(a["name"], 0), a["name"]))
+    found = sorted(store["accounts"].values(), key=lambda a: ({"codex": 1, "gemini": 2, "anthropic-api": 3, "openai-api": 4}.get(a["name"], 0), a["name"]))
     for account in found:
         for w in account["windows"]:
             key = history_key(account, w["label"])
@@ -810,7 +878,7 @@ def short_name(name):
     """AN1, OA, GO: the provider, and a claude account's number or suffix."""
     if name.startswith("claude"):
         return "AN" + name.removeprefix("claude")
-    return {"codex": "OA", "gemini": "GO"}.get(name, name)
+    return {"codex": "OA", "gemini": "GO", "anthropic-api": "AA", "openai-api": "OP"}.get(name, name)
 
 
 def short_label(label):

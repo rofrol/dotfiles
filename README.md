@@ -59,6 +59,15 @@ Casks:
 brew install --cask karabiner-elements alt-tab rectangle stats iina firefox google-chrome monitorcontrol
 ```
 
+`quicklook-video` lets Finder show thumbnails of mkv files: the cover yt-dlp
+embeds as `cover.jpg` (a `cover.webp` showed a frame instead). After
+installing, open QuickLook Video once and turn on its two extensions in System
+Settings > General > Login Items & Extensions > Media Extensions.
+
+```shell
+brew install --cask quicklook-video
+```
+
 Formulas:
 
 ```shell

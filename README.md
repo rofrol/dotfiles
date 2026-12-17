@@ -152,6 +152,27 @@ mkdir ~/.cache/starship
 starship init nu | save -f ~/.cache/starship/init.nu
 ```
 
+### mpv on-screen controller
+
+[mpv-osc](https://github.com/rofrol/mpv-osc) is a draggable, IINA-like panel
+with thumbfast thumbnails.
+
+```shell
+git clone https://github.com/rofrol/mpv-osc.git ~/personal_projects/mpv-osc
+mkdir -p ~/.config/mpv/scripts
+ln -s ~/personal_projects/mpv-osc/iina-osc.lua ~/.config/mpv/scripts/
+```
+
+For thumbnails put `thumbfast.lua` in `~/.config/mpv/scripts/` (skip this if it
+is already there):
+
+```shell
+curl -fLo ~/.config/mpv/scripts/thumbfast.lua \
+    https://raw.githubusercontent.com/po5/thumbfast/330d25ff55c749046051370a2afe5cd045e8f9fe/thumbfast.lua
+```
+
+Move an old `osc.lua` out of that directory, or two controllers are shown.
+
 ## Common
 
 ### .ignore

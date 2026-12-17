@@ -1,0 +1,1 @@
+../../../personal_projects/mpv-osc/iina-osc.lua

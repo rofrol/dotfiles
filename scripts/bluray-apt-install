@@ -1,0 +1,14 @@
+#!/bin/sh
+# Install the apt packages the Blu-ray scripts need (bluray-remux,
+# bluray-playlists, mkv-audio-roles, mkv-subs-to-srt, mkv-add-srt,
+# burned-subs-scan, hevc-encode, ffprogress). The uv scripts also need uv,
+# which apt does not have; MakeMKV rips the disc on the Windows or macOS side.
+# On macOS use brew: ffmpeg mkvtoolnix jq tesseract tesseract-lang.
+set -eu
+
+sudo apt-get update
+sudo apt-get install -y ffmpeg mkvtoolnix jq python3 \
+	tesseract-ocr tesseract-ocr-eng tesseract-ocr-pol
+
+command -v uv >/dev/null ||
+	echo "bluray-apt-install: uv is missing: https://docs.astral.sh/uv/getting-started/installation/" >&2

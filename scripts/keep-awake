@@ -1,0 +1,54 @@
+#!/bin/sh
+# Run a command while keeping the computer from sleeping when idle, the way
+# `caffeinate -i` does on macOS, on each system this runs on:
+#   macOS          caffeinate -i
+#   WSL            a Windows power request (SetThreadExecutionState with
+#                  ES_CONTINUOUS|ES_SYSTEM_REQUIRED, as PowerToys Awake does)
+#                  held by powershell.exe: WSL is a VM, so systemd-inhibit
+#                  inside it would not stop Windows from sleeping
+#   other Linux    systemd-inhibit --what=idle:sleep
+#   anything else  the command runs as is, with a warning
+# Only idle sleep is blocked: closing a laptop lid or choosing Sleep still
+# sleeps, as the power settings say.
+# Usage: keep-awake COMMAND [ARGS...]   e.g. keep-awake hevc-encode Film.mkv
+# The exit status is the command's.
+# On WSL the PowerShell process reads a pipe whose write end this script and
+# the command hold; it ends, and Windows drops the request, when both have
+# exited, also when they were killed with SIGKILL.
+set -eu
+
+[ $# -ge 1 ] || { sed -n '2,/^set -eu/s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+
+if [ "$(uname -s)" = Darwin ] && command -v caffeinate >/dev/null 2>&1; then
+  exec caffeinate -i "$@"
+fi
+
+if [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] || [ -n "${WSL_DISTRO_NAME:-}" ]; then
+  if command -v powershell.exe >/dev/null 2>&1; then
+    dir=$(mktemp -d)
+    mkfifo "$dir/hold"
+    powershell.exe -NoProfile -NonInteractive -Command '
+      Add-Type -Name P -Namespace KeepAwake -MemberDefinition '\''[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);'\''
+      if ([KeepAwake.P]::SetThreadExecutionState([uint32]"0x80000001") -eq 0) { [Console]::Error.WriteLine("keep-awake: SetThreadExecutionState failed"); exit 1 }
+      [Console]::In.ReadToEnd() | Out-Null' <"$dir/hold" >/dev/null &
+    # Opening the write end waits for the reader above; then the FIFO's name
+    # is no longer needed.
+    exec 9>"$dir/hold"
+    rm -r "$dir"
+    # Not exec: the command inherits fd 9 and keeps the request while it runs.
+    status=0
+    "$@" || status=$?
+    exec 9>&-
+    wait 2>/dev/null || true
+    exit "$status"
+  fi
+  echo "keep-awake: powershell.exe not found, running without a sleep block" >&2
+  exec "$@"
+fi
+
+if command -v systemd-inhibit >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  exec systemd-inhibit --what=idle:sleep --who=keep-awake --why="$*" "$@"
+fi
+
+echo "keep-awake: no caffeinate or systemd-inhibit, running without a sleep block" >&2
+exec "$@"

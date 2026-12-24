@@ -189,9 +189,30 @@ output.write_text("complete")
             assert atoms.index(b"moov") < atoms.index(b"mdat")
             assert not list(root.glob(f"{target.name}.*.temp"))
             assert not list(root.glob("*.lock"))
+        # --max-mb: a noisy clip far over the limit is encoded under it; a
+        # limit too small for the length writes nothing.
+        noisy = root / "noisy.mkv"
+        run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+             "testsrc2=size=640x360:rate=30,noise=alls=80:allf=t", "-f", "lavfi",
+             "-i", "sine", "-t", "6", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+             "-crf", "16", "-c:a", "aac", str(noisy)])
+        assert noisy.stat().st_size > 2_000_000, noisy.stat().st_size
+        for index, options in enumerate([[], ["--30fps"]]):
+            target = root / f"capped-{index}.mp4"
+            run(["/bin/bash", str(SCRIPT), "--max-mb", "2", "--preset", "ultrafast",
+                 *options, "-o", str(target), str(noisy)])
+            assert target.stat().st_size <= 2_000_000, target.stat().st_size
+        target = root / "too-long.mp4"
+        run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=64x64:rate=1",
+             "-t", "120", "-c:v", "libx264", str(root / "long.mkv")])
+        rejected = subprocess.run(
+            ["/bin/bash", str(SCRIPT), "--max-mb", "1", "--30fps", "-o", str(target),
+             str(root / "long.mkv")], capture_output=True, text=True)
+        assert rejected.returncode != 0 and "too long" in rejected.stderr, rejected.stderr
+        assert not target.exists() and not list(root.glob("*.temp"))
         run(["/bin/bash", str(SCRIPT), str(h264), str(vp9)])
         assert (root / "h264_wa.mp4").exists() and (root / "vp9_wa.mp4").exists()
-    print("PASS: publication, failure, cancellation, concurrency, aliases, all modes and batch")
+    print("PASS: publication, failure, cancellation, concurrency, aliases, all modes, --max-mb and batch")
 
 
 if __name__ == "__main__":

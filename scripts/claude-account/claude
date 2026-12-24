@@ -22,6 +22,9 @@
 #    history.jsonl, projects and sessions to ~/.claude, so both accounts see
 #    the same prompts and can resume the same sessions.
 #  - CLAUDE_ACCOUNT=1 or 2 forces the account (claude1 and claude2 use it).
+# It also gives both accounts the MCP servers of ~/.claude/mcp.json (a sign-in
+# to one is still per account). Not to a subcommand, nor where the caller
+# narrows what is loaded: --mcp-config servers load under --strict-mcp-config.
 # Order-safe beside claude-own-history's wrapper: the real binary (the first
 # `claude` in PATH that is not a script) is named in CLAUDE_OWN_HISTORY_REAL,
 # so that wrapper never searches PATH and finds this one again.
@@ -46,6 +49,29 @@ if [ -z "$next" ] || [ -z "$bin" ]; then
 	exit 127
 fi
 export CLAUDE_OWN_HISTORY_REAL="${CLAUDE_OWN_HISTORY_REAL:-$bin}"
+shared=$HOME/.claude/mcp.json
+case ${CLAUDE_CONFIG_DIR:-} in
+"" | "$HOME/.claude" | "$HOME/.claude-2") ;;
+*) shared= ;; # someone's own, separate configuration
+esac
+case ${1-} in
+accept-program | agents | attach | auth | auto-mode | doctor | gateway | import | install | kill | logs | mcp | plugin | plugins | project | purge | rc | remote-control | respawn | rm | setup-token | stop | ultrareview | update | upgrade) shared= ;;
+esac
+for arg in "$@"; do
+	case $arg in
+	--) break ;;
+	--strict-mcp-config | --bare | --safe-mode) shared= ;;
+	esac
+done
+# The = form: the option takes several values and must not eat a prompt.
+if [ -n "$shared" ] && [ -f "$shared" ]; then
+	# A broken file must not keep claude from starting.
+	if jq -es 'length == 1 and (.[0].mcpServers | type == "object")' "$shared" >/dev/null 2>&1; then
+		set -- "--mcp-config=$shared" "$@"
+	else
+		echo "claude: $shared is not a server list, starting without it" >&2
+	fi
+fi
 second() { CLAUDE_CONFIG_DIR="$HOME/.claude-2" exec "$next" "$@"; }
 [ -n "${CLAUDE_CONFIG_DIR:-}" ] && exec "$next" "$@"
 case "${CLAUDE_ACCOUNT:-}" in

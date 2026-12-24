@@ -8,6 +8,7 @@ Usage:
     srt-check join OUT.srt PART.srt [PART.srt ...]
     srt-check compare SOURCE.srt TRANSLATION.srt [--max-len 42]
     srt-check apply FILE.srt FIXES.json OUT.srt
+    srt-check merge BASE.srt CUES.srt OUT.srt
 
 check prints structural problems (numbering, timestamps, overlaps, empty
 blocks, more than two lines, long lines), OCR suspects (l/I confusions
@@ -22,6 +23,12 @@ same count, numbers and timestamp lines, at most two lines per block.
 apply writes OUT.srt with the fixes of FIXES.json, a list of
 {"block": "N", "old": "...", "new": "..."}; each "old" must occur exactly
 once in its block's text, or nothing is written.
+
+merge writes OUT.srt with the blocks of BASE and of CUES (e.g. the filled
+burned.srt of burned-subs-scan) in time order, renumbered. A cue whose text
+is still "#N" is left out, as is one BASE already has (same text,
+overlapping time). A cue that overlaps a BASE block is shortened to fit; where
+less than 0.3 s would be left, it keeps its times and is reported.
 
 Exit status: 0 when no problem was found, 1 otherwise, 2 on bad usage.
 Standard library only; run as `python3 -I`.
@@ -219,6 +226,44 @@ def apply(args):
     return 0
 
 
+def merge(args):
+    def timed(path):
+        result = []
+        for b in read_blocks(path):
+            m = TIME.match(b[1]) if len(b) > 1 else None
+            if not m:
+                sys.exit(f"srt-check: {path}: block {b[0]}: timestamp line {b[1:2]}")
+            result.append((millis(m.groups()[:4]), millis(m.groups()[4:]), b[2:]))
+        return result
+
+    def stamp(v):
+        return f"{v // 3600000:02}:{v // 60000 % 60:02}:{v // 1000 % 60:02},{v % 1000:03}"
+
+    base, added, unfilled, present = timed(args.base), [], 0, 0
+    for start, end, lines in timed(args.cues):
+        if not "".join(lines).strip() or re.fullmatch(r"#\d+", "".join(lines).strip()):
+            unfilled += 1
+            continue
+        overlapping = [(a, z, t) for a, z, t in base if start < z and a < end]
+        if any(t == lines for _, _, t in overlapping):
+            present += 1
+            continue
+        new_start = max([start] + [z + 1 for a, z, _ in overlapping if a <= start])
+        new_end = min([end] + [a - 1 for a, _, _ in overlapping if a > start])
+        if new_end - new_start >= 300:
+            start, end = new_start, new_end
+        elif overlapping:
+            print(f"overlap kept at {stamp(start)}: {' '.join(lines)}")
+        added.append((start, end, lines))
+    blocks = sorted(base + added, key=lambda c: c[0])
+    pathlib.Path(args.out).write_text("".join(
+        f"{n}\n{stamp(a)} --> {stamp(z)}\n" + "\n".join(t) + "\n\n"
+        for n, (a, z, t) in enumerate(blocks, 1)), encoding="utf-8")
+    print(f"{args.out}: {len(blocks)} blocks, {len(added)} added,"
+          f" {present} already there, {unfilled} without text")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0].strip(),
                                      formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -247,6 +292,11 @@ def main():
     p.add_argument("fixes")
     p.add_argument("out")
     p.set_defaults(run=apply)
+    p = sub.add_parser("merge")
+    p.add_argument("base")
+    p.add_argument("cues")
+    p.add_argument("out")
+    p.set_defaults(run=merge)
     args = parser.parse_args()
     return args.run(args)
 

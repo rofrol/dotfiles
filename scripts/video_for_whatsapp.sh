@@ -46,7 +46,8 @@
 #      (or exceeds) the source audio bitrate.
 #
 # Requirements:
-#   - ffmpeg and ffprobe installed (e.g. `brew install ffmpeg` on macOS)
+#   - ffmpeg and ffprobe installed (`brew install ffmpeg` on macOS,
+#     `sudo apt install ffmpeg` on Ubuntu, also under WSL)
 #
 # Usage:
 #   video_for_whatsapp.sh [--crf N] [--preset NAME] [--30fps] [-o OUT] input...
@@ -156,7 +157,7 @@ if [[ ! -f "$INPUT" ]]; then
 fi
 
 if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
-    echo "Error: ffmpeg/ffprobe not found. Install with: brew install ffmpeg" >&2
+    echo "Error: ffmpeg/ffprobe not found. Install with: brew install ffmpeg (macOS) or sudo apt install ffmpeg (Ubuntu)" >&2
     exit 1
 fi
 
@@ -274,6 +275,11 @@ if [[ -z "$V_BITRATE" || "$V_BITRATE" == "N/A" ]]; then
 
     # Subtract audio and ~2% for container/muxing overhead.
     V_BITRATE=$(echo "($TOTAL_BITRATE - $EST_AUDIO_BITRATE) * 0.98" | bc | cut -d. -f1)
+    # A small file whose audio bitrate is not stored either can be smaller
+    # than the 192k assumed for audio: the estimate is then unusable.
+    if [[ ! "$V_BITRATE" =~ ^[1-9][0-9]*$ ]]; then
+        V_BITRATE=""
+    fi
 fi
 
 echo "  Video codec : ${VCODEC:-unknown}"
@@ -352,6 +358,8 @@ fi
 publish_output
 echo ""
 echo "Done. Output written to: $OUTPUT"
-echo "Tip: if Finder still shows a stale/gray thumbnail, run:"
-echo "  qlmanage -r cache && qlmanage -r"
-echo "or simply move the file to a new location once — Finder will regenerate it."
+if [[ "$(uname -s)" == Darwin ]]; then
+    echo "Tip: if Finder still shows a stale/gray thumbnail, run:"
+    echo "  qlmanage -r cache && qlmanage -r"
+    echo "or simply move the file to a new location once — Finder will regenerate it."
+fi

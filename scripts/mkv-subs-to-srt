@@ -19,6 +19,25 @@ import argparse
 import pathlib
 import subprocess
 import sys
+import time
+
+
+def run_with_heartbeat(command: list[str], every: float = 30) -> None:
+    """Run pgsrip, saying now and then that it is still at work: its bar
+    counts finished files only, so with one film it stays at 0% to the end."""
+    print("mkv-subs-to-srt: extracting the subtitles (reads the whole file, minutes"
+          " for a large one), then OCR; the bar moves only at the end", file=sys.stderr)
+    start = time.monotonic()
+    process = subprocess.Popen(command)
+    while True:
+        try:
+            code = process.wait(timeout=every)
+            break
+        except subprocess.TimeoutExpired:
+            minutes, seconds = divmod(int(time.monotonic() - start), 60)
+            print(f"\nmkv-subs-to-srt: still working, {minutes}:{seconds:02d}", file=sys.stderr)
+    if code:
+        raise subprocess.CalledProcessError(code, command)
 
 
 def main() -> int:
@@ -40,7 +59,7 @@ def main() -> int:
     command = [sys.executable, "-m", "pgsrip", "rip", "--all"]
     for code in args.language or ["en", "pl"]:
         command += ["-l", code]
-    subprocess.run(command + [str(args.file)], check=True)
+    run_with_heartbeat(command + [str(args.file)])
 
     written = sorted(set(args.file.parent.glob("*.srt")) - before)
     if not written:

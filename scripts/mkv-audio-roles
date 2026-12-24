@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["numpy", "silero-vad"]
+# dependencies = ["numpy", "onnxruntime", "silero-vad"]
 # ///
 """Find audio description tracks in an MKV by listening, and flag them.
 
@@ -232,7 +232,7 @@ def main() -> None:
     main_track = max(candidates, key=lambda t: t["properties"].get("audio_channels", 0))  # first of the widest
     CENTER_LAYOUTS.update(center_layouts())
     language = main_track["properties"].get("language")
-    model = load_silero_vad()
+    model = load_silero_vad(onnx=True)  # torch 2.16 has no torch.jit.load
 
     edits = []
     for track in tracks:

@@ -4,7 +4,8 @@
 # whichever the disc has. The main playlist is the first line of
 # bluray-playlists (most tracks, then longest).
 # Usage: bluray-remux [-n] [-d ID]... [-c ID]... [DISC [OUT.mkv | DIR]]
-#   DISC contains BDMV/ (default: .), OUT defaults to ./<DISC name>.mkv;
+#   DISC contains BDMV/ (default: .), OUT defaults to DISC/<DISC name>.mkv
+#   (beside BDMV/);
 #   an existing DIR (or a path ending in /) gets DIR/<DISC name>.mkv;
 #   -n lists the playlist's tracks with their ids, prints the mkvmerge
 #   command and writes nothing;
@@ -43,7 +44,7 @@ shift $((OPTIND - 1))
 
 disc=${1:-.}
 name=$(basename "$(cd "$disc" && pwd)")
-out=${2:-.}
+out=${2:-$disc}
 case $out in
 	*/) out=$out$name.mkv ;;
 	*) [ -d "$out" ] && out=$out/$name.mkv ;;

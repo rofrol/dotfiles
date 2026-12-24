@@ -4,8 +4,8 @@
 # there, AV1 does not (software AV1 in mpv cost about 3x the CPU).
 # Audio becomes Opus 384k (5.1 stays 5.1), subtitles (unless -S)
 # and chapters are copied.
-# x265 gets 4 worker threads (pools=4) at nice 19, so the Mac stays cooler and
-# usable, and keep-awake (beside this script: caffeinate -i on macOS, a
+# It runs at nice 19. On macOS x265 also gets only 4 worker threads (pools=4),
+# so the Mac stays cooler and usable; elsewhere it uses all cores. keep-awake (beside this script: caffeinate -i on macOS, a
 # Windows power request on WSL, systemd-inhibit on Linux) keeps the computer
 # awake until the encode ends. nice 19 alone
 # let x265 take all 10 cores of an M1 Pro (~690% CPU, 89 C, loud fan);
@@ -54,10 +54,13 @@ done <<EOF
 $(ffprobe -v error -select_streams a -show_entries stream=channel_layout -of csv=p=0 "$in")
 EOF
 
+pools=
+[ "$(uname)" = Darwin ] && pools=pools=4:
+
 # $af and $subs are unquoted on purpose: they hold only the fixed option
 # words set above, which contain no glob characters.
 set -- "$(dirname "$0")/keep-awake" nice -n 19 "$(dirname "$0")/ffprogress" ffmpeg -hide_banner -nostdin -i "$in" -map 0 \
   -c:v libx265 -pix_fmt yuv420p10le -preset slow -crf 18 \
-  -x265-params "pools=4:no-sao=1:aq-mode=3:psy-rd=2.0:psy-rdoq=1.0:log-level=error" \
+  -x265-params "${pools}no-sao=1:aq-mode=3:psy-rd=2.0:psy-rdoq=1.0:log-level=error" \
   $af -c:a libopus -b:a 384k -mapping_family 1 $subs "$@" "$out"
 if [ -n "$dry" ]; then printf '%s\n' "$*"; else exec "$@"; fi

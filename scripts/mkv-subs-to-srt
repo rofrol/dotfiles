@@ -6,27 +6,30 @@
 """
 OCR a Matroska file's image subtitles (Blu-ray PGS) into .srt files next
 to it, one per track, with pgsrip and tesseract; --vtt also writes .vtt.
+mkvmerge first copies the subtitle tracks to a temporary .mks (it shows a
+percentage while it reads the whole film), and pgsrip OCRs that.
 
 Usage:
     mkv-subs-to-srt [-l en -l pl] [--vtt] FILE.mkv
 
 Needs tesseract (brew install tesseract; Polish: brew install
-tesseract-lang) and mkvextract (brew install mkvtoolnix). OCR makes
+tesseract-lang) and mkvextract (mkvmerge and mkvextract: brew install mkvtoolnix). OCR makes
 mistakes (l/I/1, italics): read the result.
 """
 
 import argparse
 import pathlib
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 
 def run_with_heartbeat(command: list[str], every: float = 30) -> None:
     """Run pgsrip, saying now and then that it is still at work: its bar
     counts finished files only, so with one film it stays at 0% to the end."""
-    print("mkv-subs-to-srt: extracting the subtitles (reads the whole file, minutes"
-          " for a large one), then OCR; the bar moves only at the end", file=sys.stderr)
+    print("mkv-subs-to-srt: OCR (the bar moves only at the end)", file=sys.stderr)
     start = time.monotonic()
     process = subprocess.Popen(command)
     while True:
@@ -52,16 +55,31 @@ def main() -> int:
         print(f"mkv-subs-to-srt: no file {args.file}", file=sys.stderr)
         return 1
 
-    before = set(args.file.parent.glob("*.srt"))
-    # pgsrip's own CLI, from this script's environment. --all: a disc's two
-    # English tracks (plain and SDH) often carry no flags, and pgsrip would
-    # drop the second as a duplicate. Existing .srt files are kept.
-    command = [sys.executable, "-m", "pgsrip", "rip", "--all"]
-    for code in args.language or ["en", "pl"]:
-        command += ["-l", code]
-    run_with_heartbeat(command + [str(args.file)])
+    with tempfile.TemporaryDirectory() as temp:
+        # pgsrip names each .srt after its input, so the .mks keeps the stem.
+        subtitles = pathlib.Path(temp) / f"{args.file.stem}.mks"
+        print("mkv-subs-to-srt: copying the subtitle tracks (reads the whole file)",
+              file=sys.stderr)
+        code = subprocess.run(["mkvmerge", "-o", str(subtitles), "--no-video", "--no-audio",
+                               "--no-chapters", "--no-attachments", str(args.file)]).returncode
+        if code > 1:  # 1 is a warning, the file is written
+            return code
 
-    written = sorted(set(args.file.parent.glob("*.srt")) - before)
+        # pgsrip's own CLI, from this script's environment. --all: a disc's two
+        # English tracks (plain and SDH) often carry no flags, and pgsrip would
+        # drop the second as a duplicate.
+        command = [sys.executable, "-m", "pgsrip", "rip", "--all"]
+        for code in args.language or ["en", "pl"]:
+            command += ["-l", code]
+        run_with_heartbeat(command + [str(subtitles)])
+
+        written = []
+        for srt in sorted(pathlib.Path(temp).glob("*.srt")):
+            target = args.file.parent / srt.name
+            if not target.exists():  # existing .srt files are kept
+                shutil.move(srt, target)
+                written.append(target)
+
     if not written:
         print("mkv-subs-to-srt: no new .srt (no image subtitles in those languages,"
               " or the files exist already)", file=sys.stderr)

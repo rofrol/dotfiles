@@ -67,8 +67,18 @@ SIMILAR = 0.5  # median envelope correlation of a similar film bed
 BED_DB = 6.0  # largest median level difference of the film bed, in dB
 
 
+# ffmpeg prints this after a seek that lands between two TrueHD major syncs
+# (only those packets are keyframes). The file is fine.
+SEEK_NOISE = b"File is broken, keyframes not correctly marked!"
+
+
 def run(command: list[str]) -> bytes:
-    return subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout
+    done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    sys.stderr.buffer.write(b"".join(
+        line for line in done.stderr.splitlines(keepends=True) if SEEK_NOISE not in line))
+    sys.stderr.flush()
+    done.check_returncode()
+    return done.stdout
 
 
 def audio_tracks(path: str) -> list[dict]:

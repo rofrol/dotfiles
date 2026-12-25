@@ -20,6 +20,8 @@
 #   Extra options go before OUT, e.g. `-- -t 60` for a one-minute test clip.
 # Settings (CRF 18, preset slow, no `tune grain`, psy-rd/psy-rdoq instead)
 # and their measurements: kisswiki src/ffmpeg/hevc_encode_film.md.
+# Native Windows (survives WSL stopping): hevc-encode.ps1 beside this script;
+# change the ffmpeg options in both.
 set -eu
 
 dry=

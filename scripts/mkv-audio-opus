@@ -1,0 +1,37 @@
+#!/bin/sh
+# Re-encode every audio track of a Matroska file to Opus 384k (5.1 stays
+# 5.1, 7.1 stays 7.1). Video, subtitles, chapters, track names and flags are
+# copied. Object audio (Atmos, DTS:X) is lost: only the channel bed remains.
+# The same audio settings as hevc-encode beside this script.
+# Usage: mkv-audio-opus [-n] IN.mkv [OUT.mkv]
+#   OUT defaults to IN with _opus before the extension; -n prints the command.
+# Needs ffmpeg; keep-awake and ffprogress are beside this script.
+set -eu
+
+dry=
+[ "${1:-}" = -n ] && { dry=1; shift; }
+[ $# -ge 1 ] && [ $# -le 2 ] || { sed -n '2,/^set -eu/s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+in=$1
+out=${2:-${in%.*}_opus.mkv}
+[ -f "$in" ] || { echo "mkv-audio-opus: $in not found" >&2; exit 1; }
+[ -e "$out" ] && { echo "mkv-audio-opus: $out exists" >&2; exit 1; }
+
+# libopus refuses 5.1(side): relabel it in every audio track that has it.
+# Assigned first so that a failing ffprobe stops the script.
+layouts=$(ffprobe -v error -select_streams a -show_entries stream=channel_layout -of csv=p=0 "$in")
+af=
+n=0
+while IFS= read -r layout; do
+  case $layout in
+    '5.1(side)') af="$af -filter:a:$n channelmap=channel_layout=5.1" ;;
+    '5.0(side)') af="$af -filter:a:$n channelmap=channel_layout=5.0" ;;
+  esac
+  n=$((n + 1))
+done <<EOF
+$layouts
+EOF
+
+# $af is unquoted on purpose: it holds only the fixed option words set above.
+set -- "$(dirname "$0")/keep-awake" "$(dirname "$0")/ffprogress" ffmpeg -hide_banner -nostdin -i "$in" \
+  -map 0 -c copy $af -c:a libopus -b:a 384k -mapping_family 1 "$out"
+if [ -n "$dry" ]; then printf '%s\n' "$*"; else exec "$@"; fi

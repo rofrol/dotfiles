@@ -16,6 +16,11 @@
 #  - Both known, neither free: the one that is free again first.
 #  - Otherwise (the first not known free, the second not free or not known;
 #    no store): the first.
+#  - The account picked above is logged out and the other is logged in, both as
+#    `claude auth status` of the real binary says: the other, and a line on
+#    stderr names the command to sign in again (`claude1` or `claude2`, which
+#    reach a logged-out account). Asked at each start of a session, not of a
+#    subcommand, --help or --version.
 #  - CLAUDE_CONFIG_DIR already set: the caller chose (claude2, AgentDeck's
 #    handoff); nothing is changed.
 #  - -c/--continue/-r/--resume are picked like any start: ~/.claude-2 links
@@ -49,13 +54,15 @@ if [ -z "$next" ] || [ -z "$bin" ]; then
 	exit 127
 fi
 export CLAUDE_OWN_HISTORY_REAL="${CLAUDE_OWN_HISTORY_REAL:-$bin}"
+session=1
 shared=$HOME/.claude/mcp.json
 case ${CLAUDE_CONFIG_DIR:-} in
 "" | "$HOME/.claude" | "$HOME/.claude-2") ;;
 *) shared= ;; # someone's own, separate configuration
 esac
 case ${1-} in
-accept-program | agents | attach | auth | auto-mode | doctor | gateway | import | install | kill | logs | mcp | plugin | plugins | project | purge | rc | remote-control | respawn | rm | setup-token | stop | ultrareview | update | upgrade) shared= ;;
+accept-program | agents | attach | auth | auto-mode | doctor | gateway | import | install | kill | logs | mcp | plugin | plugins | project | purge | rc | remote-control | respawn | rm | setup-token | stop | ultrareview | update | upgrade) shared= session= ;;
+-h | --help | -v | --version) session= ;;
 esac
 for arg in "$@"; do
 	case $arg in
@@ -95,5 +102,21 @@ pick=$("$HOME/.local/bin/ai-usage" --json 2>/dev/null | jq -r '
 	  elif $a.free or $b.free then (if $b.free then 2 else 1 end)
 	  elif $b.again < $a.again then 2
 	  else 1 end' 2>/dev/null) || pick=
+# `is_logged_in ACCOUNT true|false`: only on that explicit answer; a failed or
+# unreadable one is neither. stdin is left for the session (`claude -p`).
+is_logged_in() {
+	if [ "$1" = 2 ]; then
+		CLAUDE_CONFIG_DIR="$HOME/.claude-2" "$bin" auth status </dev/null 2>/dev/null
+	else
+		"$bin" auth status </dev/null 2>/dev/null
+	fi | jq -e ".loggedIn == $2" >/dev/null 2>&1
+}
+if [ -n "$session" ]; then
+	[ "$pick" = 2 ] && picked=2 other=1 || picked=1 other=2
+	if is_logged_in "$picked" false && is_logged_in "$other" true; then
+		echo "claude: account $picked is logged out, using account $other (sign in: claude$picked auth login)" >&2
+		pick=$other
+	fi
+fi
 [ "$pick" = 2 ] && second "$@"
 exec "$next" "$@"

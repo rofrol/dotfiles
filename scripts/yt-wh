@@ -9,10 +9,12 @@ trap 'rm -f "$PATH_FILE"' EXIT
 
 # The user config embeds subtitles; in an .m4a the Metadata postprocessor then
 # fails with "Encoder not found" (yt-dlp#7288), and the transcriber needs only audio.
+# Some sites (9gag) offer no audio-only format: then take the best combined one
+# and let --extract-audio drop the picture.
 yt-dlp \
 	--extract-audio \
 	--no-embed-subs --no-write-subs --no-write-auto-subs \
-	--format bestaudio \
+	--format bestaudio/best \
 	--print-to-file after_move:filepath "$PATH_FILE" \
 	"$URL"
 

@@ -1027,6 +1027,11 @@ def main() -> None:
         token=hf_token,
     )
 
+    # On the CPU, oneDNN can fail in the segmentation LSTM with
+    # "could not create a primitive", so use the GPU when there is one.
+    if torch.backends.mps.is_available():
+        pipeline.to(torch.device("mps"))
+
     transcription = load_or_transcribe(
         file,
         args.language,
